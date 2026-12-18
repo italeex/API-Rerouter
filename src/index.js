@@ -1,20 +1,27 @@
 import { loadConfig } from './config.js';
 import { KeyPool } from './key-pool.js';
-import { createProxyServer } from './proxy-server.js';
+import { createProxyServer, createProxyStats } from './proxy-server.js';
+import { Telemetry } from './telemetry.js';
+import { createDashboard } from './dashboard.js';
 
 async function main() {
   const config = await loadConfig();
   const pool = new KeyPool(config.keys);
-  const { server } = createProxyServer({ config, pool });
+  const stats = createProxyStats();
+  const telemetry = new Telemetry();
+  const dashboard = createDashboard({ config, pool, telemetry, stats });
+  const { server } = createProxyServer({ config, pool, telemetry, stats, dashboard });
 
   server.listen(config.port, config.host, () => {
     const address = server.address();
     const port = address && typeof address === 'object' ? address.port : config.port;
-    console.log(`TokenRouter key pool proxy listening on http://${config.host}:${port}`);
+    const baseUrl = `http://${config.host}:${port}`;
+    console.log(`Rerouter listening on ${baseUrl}`);
     console.log(`Keys loaded: ${config.keys.length} (${config.keys.map((key) => key.id).join(', ')})`);
     console.log(`Upstream: ${config.upstreamBaseUrl}`);
-    console.log(`Health: http://${config.host}:${port}/health`);
-    console.log(`Stats:  http://${config.host}:${port}/stats`);
+    console.log(`Health:    ${baseUrl}/health`);
+    console.log(`Stats:     ${baseUrl}/stats`);
+    console.log(`Dashboard: ${baseUrl}/dashboard`);
   });
 
   const shutdown = () => {
@@ -26,6 +33,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error(`Failed to start proxy: ${err.message}`);
+  console.error(`Failed to start Rerouter: ${err.message}`);
   process.exit(1);
 });

@@ -1,6 +1,7 @@
 import http from 'node:http';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { Telemetry } from './telemetry.js';
 
 const RESPONSE_HEADER_ALLOWLIST = new Set([
   'content-type',
@@ -176,8 +177,8 @@ function respondWithFailure(res, failure, pool) {
   sendRawResponse(res, status, body, headers);
 }
 
-export function createProxyServer({ config, pool, fetchImpl = globalThis.fetch }) {
-  const stats = {
+export function createProxyStats() {
+  return {
     startedAt: Date.now(),
     requests: 0,
     active: 0,
@@ -189,6 +190,16 @@ export function createProxyServer({ config, pool, fetchImpl = globalThis.fetch }
     rateLimitedAttempts: 0,
     queueWaits: 0,
   };
+}
+
+export function createProxyServer({
+  config,
+  pool,
+  fetchImpl = globalThis.fetch,
+  telemetry = new Telemetry(),
+  dashboard = null,
+  stats = createProxyStats(),
+}) {
 
   async function handleModels(req, res) {
     const key = pool.bestEffortPick();
@@ -242,6 +253,25 @@ export function createProxyServer({ config, pool, fetchImpl = globalThis.fetch }
     let clientGone = false;
     let completedOk = false;
 
+    let requestMeta = {};
+    try {
+      const parsed = JSON.parse(body.toString('utf8'));
+      if (parsed && typeof parsed === 'object') {
+        requestMeta = {
+          model: typeof parsed.model === 'string' ? parsed.model : null,
+          stream: parsed.stream === true,
+        };
+      }
+    } catch {
+      // Non-JSON bodies are forwarded as-is; telemetry simply records no model.
+    }
+    const telemetryId = telemetry.start({
+      sessionId: req.headers['x-opencode-session'] ?? req.headers['x-session-id'] ?? null,
+      model: requestMeta.model,
+      stream: requestMeta.stream,
+      userAgent: req.headers['user-agent'] || null,
+    });
+
     const onClose = () => {
       if (!res.writableFinished) {
         clientGone = true;
@@ -294,12 +324,14 @@ export function createProxyServer({ config, pool, fetchImpl = globalThis.fetch }
           }
 
           stats.queueWaits++;
+          telemetry.phase(telemetryId, 'queued');
           await sleep(waitMs + 15, abortCtrl.signal);
           continue;
         }
 
         attempts++;
         if (attempts > 1) stats.retries++;
+        telemetry.attempt(telemetryId, key.id);
 
         pool.acquire(key);
         const attemptStarted = Date.now();
@@ -372,6 +404,7 @@ export function createProxyServer({ config, pool, fetchImpl = globalThis.fetch }
         if (upstreamRes.status >= 200 && upstreamRes.status < 300) {
           pool.markSuccess(key, latencyMs);
           stats.completed++;
+          telemetry.phase(telemetryId, 'streaming');
 
           const headers = pickResponseHeaders(upstreamRes.headers);
           if (!headers['content-type']) headers['content-type'] = 'application/json';
@@ -480,7 +513,12 @@ export function createProxyServer({ config, pool, fetchImpl = globalThis.fetch }
     } finally {
       res.off('close', onClose);
       stats.active--;
-      if (clientGone && !completedOk) stats.aborted++;
+      const aborted = clientGone && !completedOk;
+      if (aborted) stats.aborted++;
+      telemetry.finish(telemetryId, {
+        status: res.headersSent ? res.statusCode : null,
+        outcome: aborted ? 'aborted' : completedOk ? 'completed' : 'failed',
+      });
     }
   }
 
@@ -514,6 +552,69 @@ export function createProxyServer({ config, pool, fetchImpl = globalThis.fetch }
         keyPool: pool.snapshot(),
       });
       return;
+    }
+
+    if (dashboard) {
+      if ((url.pathname === '/dashboard' || url.pathname === '/dashboard/') && req.method === 'GET') {
+        const asset = dashboard.getAsset('index');
+        if (!asset) {
+          sendJson(res, 500, openaiError(500, 'Dashboard asset is missing', 'proxy_error'));
+          return;
+        }
+        res.writeHead(200, {
+          'content-type': asset.contentType,
+          'cache-control': 'no-cache',
+          'x-content-type-options': 'nosniff',
+        });
+        res.end(asset.body);
+        return;
+      }
+
+      const assetByPath = {
+        '/dashboard/app.js': 'app',
+        '/dashboard/style.css': 'style',
+        '/dashboard/util.js': 'util',
+        '/dashboard/graph.js': 'graph',
+        '/dashboard/panel.js': 'panel',
+      };
+      if (assetByPath[url.pathname] && req.method === 'GET') {
+        const asset = dashboard.getAsset(assetByPath[url.pathname]);
+        if (!asset) {
+          sendJson(res, 404, openaiError(404, `Dashboard asset not found: ${url.pathname}`, 'invalid_request_error', 'not_found'));
+          return;
+        }
+        res.writeHead(200, {
+          'content-type': asset.contentType,
+          'cache-control': 'no-cache',
+          'x-content-type-options': 'nosniff',
+        });
+        res.end(asset.body);
+        return;
+      }
+
+      if (url.pathname === '/dashboard/api/state' && req.method === 'GET') {
+        try {
+          const state = await dashboard.getState();
+          sendJson(res, 200, state, {
+            'cache-control': 'no-store',
+            'x-content-type-options': 'nosniff',
+          });
+        } catch {
+          sendJson(res, 503, { ok: false, error: 'Dashboard state is temporarily unavailable' }, {
+            'cache-control': 'no-store',
+          });
+        }
+        return;
+      }
+
+      if (url.pathname === '/dashboard' || url.pathname === '/dashboard/' || url.pathname.startsWith('/dashboard/')) {
+        if (req.method !== 'GET') {
+          sendJson(res, 405, openaiError(405, 'Method not allowed', 'invalid_request_error', 'method_not_allowed'));
+          return;
+        }
+        sendJson(res, 404, openaiError(404, `Not found: ${req.method} ${url.pathname}`, 'invalid_request_error', 'not_found'));
+        return;
+      }
     }
 
     if (url.pathname === '/v1/models' && req.method === 'GET') {
@@ -560,5 +661,5 @@ export function createProxyServer({ config, pool, fetchImpl = globalThis.fetch }
     socket.setNoDelay(true);
   });
 
-  return { server, stats, pool };
+  return { server, stats, pool, telemetry };
 }

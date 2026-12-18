@@ -5,7 +5,7 @@
   "description": "Local OpenAI-compatible proxy that pools multiple TokenRouter API keys behind one endpoint.",
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=22.13"
   },
   "scripts": {
     "start": "node src/index.js",

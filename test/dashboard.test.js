@@ -1,0 +1,296 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+import { KeyPool } from '../src/key-pool.js';
+import { Telemetry } from '../src/telemetry.js';
+import { createDashboard } from '../src/dashboard.js';
+import { createProxyServer, createProxyStats } from '../src/proxy-server.js';
+
+const CONFIG = {
+  host: '127.0.0.1',
+  port: 8787,
+  upstreamBaseUrl: 'http://127.0.0.1:1/v1',
+  maxAttempts: 4,
+  maxQueueWaitMs: 1000,
+  headersTimeoutMs: 3000,
+  defaultRateLimitCooldownMs: 200,
+  maxCooldownMs: 2000,
+  serverErrorCooldownMs: 50,
+  quarantineMs: 5000,
+  maxBodyBytes: 1024 * 1024,
+};
+
+function listen(server, port = 0) {
+  return new Promise((resolve) => {
+    server.listen(port, '127.0.0.1', () => resolve(server.address().port));
+  });
+}
+
+function close(server) {
+  server.closeAllConnections?.();
+  return new Promise((resolve) => server.close(resolve));
+}
+
+function createOpenCodeDb(file, now) {
+  const db = new DatabaseSync(file);
+  db.exec(`
+    CREATE TABLE session_v2 (
+      id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, directory TEXT, agent TEXT, model TEXT,
+      time_created INTEGER, time_updated INTEGER, time_busy INTEGER, time_idle INTEGER,
+      time_archived INTEGER, tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER,
+      tokens_cache_read INTEGER, tokens_cache_write INTEGER, cost REAL
+    );
+  `);
+  const insert = db.prepare(`
+    INSERT INTO session_v2 (
+      id, parent_id, title, directory, agent, model, time_created, time_updated,
+      time_busy, time_idle, time_archived, tokens_input, tokens_output, tokens_reasoning,
+      tokens_cache_read, tokens_cache_write, cost
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  insert.run(
+    'ses_pool_main',
+    null,
+    'Сессия через Rerouter',
+    'Z:/projects/demo',
+    'build',
+    JSON.stringify({ id: 'deepseek/deepseek-v4.1-flash-1214-free', providerID: 'tokenrouter-pool', variant: 'high' }),
+    now - 60_000,
+    now - 1000,
+    now - 1500,
+    now - 5000,
+    null,
+    1200,
+    340,
+    120,
+    400,
+    80,
+    0,
+  );
+  insert.run(
+    'ses_pool_sub',
+    'ses_pool_main',
+    'Субагент пула',
+    'Z:/projects/demo',
+    'build',
+    JSON.stringify({ id: 'deepseek/deepseek-v4.1-flash-1214-free', providerID: 'tokenrouter-pool' }),
+    now - 5000,
+    now - 2000,
+    null,
+    null,
+    null,
+    300,
+    50,
+    10,
+    0,
+    0,
+    0,
+  );
+  insert.run(
+    'ses_builtin',
+    null,
+    'Встроенная сессия',
+    'Z:/projects/other',
+    'build',
+    JSON.stringify({ id: 'deepseek-v4.1-flash-free', providerID: 'opencode' }),
+    now - 10_000,
+    now - 8000,
+    null,
+    null,
+    null,
+    50,
+    10,
+    0,
+    0,
+    0,
+    0,
+  );
+  db.close();
+}
+
+test('dashboard discovers providers and sessions, serves assets, and omits secrets', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rerouter-dashboard-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const now = Date.now();
+  const dbPath = path.join(tmp, 'opencode.db');
+  createOpenCodeDb(dbPath, now);
+
+  const configPath = path.join(tmp, 'opencode.json');
+  const configDoc = {
+    model: 'tokenrouter/deepseek/deepseek-v4.1-flash-1214-free',
+    providers: {
+      tokenrouter: {
+        name: 'TokenRouter',
+        package: '@opencode/ai/providers/openai-compatible',
+        settings: { baseURL: 'https://api.tokenrouter.com/v1', apiKey: 'sk-secret-provider-key' },
+        models: { 'deepseek/deepseek-v4.1-flash-1214-free': {} },
+      },
+      'tokenrouter-pool': {
+        name: 'Rerouter',
+        package: '@opencode/ai/providers/openai-compatible',
+        settings: { baseURL: 'http://127.0.0.1:8787/v1', apiKey: 'sk-secret-local-key' },
+        models: { 'deepseek/deepseek-v4.1-flash-1214-free': {} },
+      },
+    },
+  };
+  fs.writeFileSync(configPath, `// opencode config\n${JSON.stringify(configDoc, null, 2)}\n`, 'utf8');
+
+  const pool = new KeyPool([{ id: 'account-2', apiKey: 'sk-pool-secret-key' }]);
+  const stats = createProxyStats();
+  const telemetry = new Telemetry();
+  const dashboard = createDashboard({
+    config: CONFIG,
+    pool,
+    telemetry,
+    stats,
+    opencodeConfigPath: configPath,
+    opencodeDbPath: dbPath,
+  });
+  const { server } = createProxyServer({ config: CONFIG, pool, stats, telemetry, dashboard });
+  const port = await listen(server);
+  t.after(() => close(server));
+  const base = `http://127.0.0.1:${port}`;
+
+  const htmlRes = await fetch(`${base}/dashboard`);
+  assert.equal(htmlRes.status, 200);
+  assert.match(htmlRes.headers.get('content-type'), /text\/html/);
+  assert.match(await htmlRes.text(), /\/dashboard\/app\.js/);
+
+  const appRes = await fetch(`${base}/dashboard/app.js`);
+  assert.equal(appRes.status, 200);
+  assert.match(appRes.headers.get('content-type'), /text\/javascript/);
+  assert.match(await appRes.text(), /POLL_MS/);
+
+  const stateRes = await fetch(`${base}/dashboard/api/state`);
+  assert.equal(stateRes.status, 200);
+  assert.match(stateRes.headers.get('cache-control'), /no-store/);
+  const stateText = await stateRes.text();
+  assert.ok(!stateText.includes('sk-'));
+  assert.ok(!stateText.includes('apiKey'));
+  const state = JSON.parse(stateText);
+
+  assert.equal(state.ok, true);
+  assert.equal(state.rerouterProviderId, 'tokenrouter-pool');
+  assert.equal(state.defaultProviderId, 'tokenrouter');
+  const providerIds = state.providers.map((provider) => provider.id);
+  assert.ok(providerIds.includes('tokenrouter'));
+  assert.ok(providerIds.includes('tokenrouter-pool'));
+  assert.ok(providerIds.includes('opencode'));
+  const rerouter = state.providers.find((provider) => provider.id === 'tokenrouter-pool');
+  assert.equal(rerouter.type, 'rerouter');
+  assert.equal(rerouter.sessionCount, 2);
+  assert.equal(rerouter.busySessions, 1);
+  const builtin = state.providers.find((provider) => provider.id === 'opencode');
+  assert.equal(builtin.type, 'builtin');
+
+  const main = state.sessions.find((session) => session.id === 'ses_pool_main');
+  assert.equal(main.title, 'Сессия через Rerouter');
+  assert.equal(main.busy, true);
+  assert.equal(main.tokens.total, 1540);
+  const sub = state.sessions.find((session) => session.id === 'ses_pool_sub');
+  assert.equal(sub.isSubagent, true);
+  assert.equal(sub.parentId, 'ses_pool_main');
+
+  const missing = await fetch(`${base}/dashboard/missing`);
+  assert.equal(missing.status, 404);
+  const wrongMethod = await fetch(`${base}/dashboard`, { method: 'POST' });
+  assert.equal(wrongMethod.status, 405);
+});
+
+test('telemetry captures active and completed requests with session details only', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rerouter-telemetry-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const now = Date.now();
+  const dbPath = path.join(tmp, 'opencode.db');
+  createOpenCodeDb(dbPath, now);
+  const configPath = path.join(tmp, 'opencode.json');
+  fs.writeFileSync(configPath, JSON.stringify({
+    providers: {
+      'tokenrouter-pool': {
+        name: 'Rerouter',
+        settings: { baseURL: 'http://127.0.0.1:8787/v1', apiKey: 'sk-secret-local-key' },
+        models: { 'deepseek/deepseek-v4.1-flash-1214-free': {} },
+      },
+    },
+  }));
+
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      setTimeout(() => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ id: 'ok', choices: [] }));
+      }, 180);
+    });
+  });
+  const upstreamPort = await listen(upstream);
+  t.after(() => close(upstream));
+
+  const config = { ...CONFIG, upstreamBaseUrl: `http://127.0.0.1:${upstreamPort}/v1` };
+  const pool = new KeyPool([{ id: 'account-2', apiKey: 'sk-pool-secret-key' }]);
+  const stats = createProxyStats();
+  const telemetry = new Telemetry();
+  const dashboard = createDashboard({
+    config,
+    pool,
+    telemetry,
+    stats,
+    opencodeConfigPath: configPath,
+    opencodeDbPath: dbPath,
+    refreshMs: 0,
+  });
+  const { server } = createProxyServer({ config, pool, stats, telemetry, dashboard });
+  const port = await listen(server);
+  t.after(() => close(server));
+  const base = `http://127.0.0.1:${port}`;
+
+  const chatPromise = fetch(`${base}/v1/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-opencode-session': 'ses_pool_main',
+    },
+    body: JSON.stringify({
+      model: 'deepseek/deepseek-v4.1-flash-1214-free',
+      messages: [{ role: 'user', content: 'secret prompt should not appear' }],
+      max_tokens: 16,
+    }),
+  });
+
+  let activeState;
+  for (let i = 0; i < 20; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    activeState = await (await fetch(`${base}/dashboard/api/state`)).json();
+    if (activeState.requests.active.length > 0) break;
+  }
+  assert.equal(activeState.requests.active.length, 1);
+  const active = activeState.requests.active[0];
+  assert.equal(active.sessionId, 'ses_pool_main');
+  assert.equal(active.sessionTitle, 'Сессия через Rerouter');
+  assert.equal(active.providerId, 'tokenrouter-pool');
+  assert.equal(active.keyId, 'account-2');
+  assert.equal(active.model, 'deepseek/deepseek-v4.1-flash-1214-free');
+  assert.ok(!JSON.stringify(activeState).includes('secret prompt'));
+  assert.ok(!JSON.stringify(activeState).includes('sk-'));
+
+  const chatRes = await chatPromise;
+  assert.equal(chatRes.status, 200);
+  await chatRes.text();
+
+  const afterState = await (await fetch(`${base}/dashboard/api/state`)).json();
+  assert.equal(afterState.requests.active.length, 0);
+  assert.equal(afterState.requests.recent.length, 1);
+  const finished = afterState.requests.recent[0];
+  assert.equal(finished.outcome, 'completed');
+  assert.equal(finished.status, 200);
+  assert.ok(finished.durationMs >= 150);
+  assert.equal(finished.endedAt - finished.startedAt, finished.durationMs);
+  assert.equal(finished.keyId, 'account-2');
+  assert.equal(finished.attempts, 1);
+});
