@@ -622,7 +622,8 @@ export function createDashboard({
         sessionTitle: session?.title || null,
         sessionModel: session?.modelId || null,
         sessionExists: Boolean(session),
-        sessionIsSubagent: Boolean(session?.isSubagent),
+        sessionIsSubagent: Boolean(session?.isSubagent || request.parentSessionId),
+        parentSessionId: request.parentSessionId || session?.parentId || null,
       };
     }
 

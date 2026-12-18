@@ -342,8 +342,16 @@ export function createProxyServer({
     } catch {
       // Non-JSON bodies are forwarded as-is; telemetry simply records no model.
     }
+    const sessionIdHeader = req.headers['x-opencode-session-id'] ??
+      req.headers['x-opencode-session'] ??
+      req.headers['x-session-id'] ??
+      null;
+    const parentSessionIdHeader = req.headers['x-opencode-parent-session-id'] ??
+      req.headers['x-parent-session-id'] ??
+      null;
     const telemetryId = telemetry.start({
-      sessionId: req.headers['x-opencode-session'] ?? req.headers['x-session-id'] ?? null,
+      sessionId: sessionIdHeader,
+      parentSessionId: parentSessionIdHeader,
       model: requestMeta.model,
       stream: requestMeta.stream,
       userAgent: req.headers['user-agent'] || null,

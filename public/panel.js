@@ -102,6 +102,16 @@ export function createPanel({ container, state, onSelectSession, onSelectProvide
     ].filter(Boolean).join(' ');
 
     const meta = [];
+    if (request.sessionIsSubagent) {
+      meta.push(el(
+        'span',
+        {
+          class: 'req-subagent',
+          title: request.parentSessionId ? `Субагент · родитель ${request.parentSessionId}` : 'Субагент',
+        },
+        'субагент',
+      ));
+    }
     if (request.keyId) {
       meta.push(el('span', { class: 'req-key', style: { '--key-color': keyColor } }, request.keyId));
     }
@@ -186,12 +196,17 @@ export function createPanel({ container, state, onSelectSession, onSelectProvide
   function renderPoolStrip() {
     const keys = pool().keys || [];
     if (!keys.length) return null;
+    const tpsByKey = new Map((data()?.tps?.keys || []).map((entry) => [entry.id, entry]));
     return el(
       'div',
       { class: 'pool-strip' },
       keys.map((key) => {
         const status = keyStatusInfo(key);
         const color = poolKeyColor(key.id, keys);
+        const keyTps = tpsByKey.get(key.id);
+        const stateText = keyTps && keyTps.tps > 0
+          ? `${status.label} · ${keyTps.tps.toFixed(1)} t/s`
+          : status.label;
         return el(
           'button',
           {
@@ -206,7 +221,7 @@ export function createPanel({ container, state, onSelectSession, onSelectProvide
             'span',
             { class: 'pool-chip-copy' },
             el('span', { class: 'pool-chip-name' }, key.id),
-            el('span', { class: 'pool-chip-state' }, status.label),
+            el('span', { class: 'pool-chip-state' }, stateText),
           ),
         );
       }),
@@ -230,7 +245,7 @@ export function createPanel({ container, state, onSelectSession, onSelectProvide
     );
   }
 
-  function keyCard(key, allKeys) {
+  function keyCard(key, allKeys, keyTps = null) {
     const status = keyStatusInfo(key);
     const color = poolKeyColor(key.id, allKeys);
     const classes = `key-card ${keyKindClass(status.kind)}`;
@@ -251,8 +266,15 @@ export function createPanel({ container, state, onSelectSession, onSelectProvide
         keyStat('успешно', formatInt(key.successes)),
         keyStat('429', formatInt(key.rateLimits)),
         keyStat('в полёте', formatInt(key.inFlight)),
+        keyStat('t/s за 60 с', keyTps ? keyTps.tps.toFixed(1) : '—'),
       ),
-      el('div', { class: 'key-meta' }, status.detail),
+      el(
+        'div',
+        { class: 'key-meta' },
+        keyTps && keyTps.requests > 0
+          ? `${status.detail} · ${formatInt(keyTps.tokens)} вых. ток. за 60 с`
+          : status.detail,
+      ),
     );
   }
 
@@ -263,6 +285,8 @@ export function createPanel({ container, state, onSelectSession, onSelectProvide
     const metaParts = [shortModel(session.modelId)];
     if (session.agent) metaParts.push(session.agent);
     if (session.isSubagent) metaParts.push('субагент');
+    const tokenTotal = session.tokens?.total || 0;
+    if (tokenTotal > 0) metaParts.push(`${formatTokens(tokenTotal)} ток.`);
     return el(
       'button',
       {
@@ -412,7 +436,11 @@ export function createPanel({ container, state, onSelectSession, onSelectProvide
       const stats = dataObj.proxy?.stats || {};
       const tps = dataObj.tps || {};
       const avgTps = typeof tps.avg === 'number' ? tps.avg : null;
-      const lastTps = typeof tps.last === 'number' ? tps.last : null;
+      const aggregateTps = typeof tps.aggregate === 'number' ? tps.aggregate : null;
+      const concurrency = typeof tps.concurrency === 'number' ? tps.concurrency : null;
+      const keys = dataObj.proxy?.pool?.keys || [];
+      const activeKeys = tps.activeKeys || 0;
+      const tpsByKey = new Map((tps.keys || []).map((entry) => [entry.id, entry]));
       out.push(sectionLabel('Сводка Rerouter'));
       out.push(el(
         'div',
@@ -422,10 +450,10 @@ export function createPanel({ container, state, onSelectSession, onSelectProvide
         statBox('ПОВТОРЫ', formatInt(stats.retries || 0), `429: ${formatInt(stats.rateLimitedAttempts || 0)}`),
         statBox('ОЧЕРЕДЬ', formatInt(stats.queueWaits || 0), `отменено: ${formatInt(stats.aborted || 0)}`),
         statBox(
-          'СКОРОСТЬ',
-          avgTps != null ? `${avgTps.toFixed(1)} t/s` : '—',
-          avgTps != null
-            ? `средняя за 60 с · последний ${lastTps != null ? `${lastTps.toFixed(1)} t/s` : '—'}`
+          'СУММАРНЫЙ TPS',
+          aggregateTps != null ? `${aggregateTps.toFixed(1)} t/s` : '—',
+          aggregateTps != null
+            ? `поток ${avgTps != null ? avgTps.toFixed(1) : '—'} t/s · ×${concurrency != null ? concurrency.toFixed(1) : '—'} · ключей ${activeKeys}/${keys.length}`
             : 'ждём usage от модели',
         ),
         statBox(
@@ -435,10 +463,9 @@ export function createPanel({ container, state, onSelectSession, onSelectProvide
         ),
       ));
 
-      const keys = dataObj.proxy?.pool?.keys || [];
       out.push(sectionLabel('Ключи пула', keys.length));
       if (keys.length) {
-        out.push(el('div', { class: 'key-list' }, keys.map((key) => keyCard(key, keys))));
+        out.push(el('div', { class: 'key-list' }, keys.map((key) => keyCard(key, keys, tpsByKey.get(key.id) || null))));
       } else {
         out.push(feedEmptyLine('В пуле нет ключей.'));
       }
@@ -564,6 +591,18 @@ export function createPanel({ container, state, onSelectSession, onSelectProvide
         ),
       ),
     ));
+
+    const subagents = (dataObj.sessions || [])
+      .filter((item) => item.parentId === session.id)
+      .sort((a, b) => (Number(b.live) - Number(a.live)) || ((b.updatedAt || 0) - (a.updatedAt || 0)));
+    if (subagents.length) {
+      out.push(sectionLabel('Субагенты', subagents.length));
+      out.push(el(
+        'div',
+        { class: 'mini-session-list' },
+        subagents.slice(0, 12).map((item) => miniSession(item, providerColor(item.providerId))),
+      ));
+    }
 
     const isRerouter = provider?.type === 'rerouter' || session.providerId === rerouterId();
     const active = (dataObj.requests?.active || []).filter((request) => request.sessionId === session.id);

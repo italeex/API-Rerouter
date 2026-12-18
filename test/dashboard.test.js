@@ -340,6 +340,139 @@ test('telemetry captures active and completed requests with session details only
   assert.ok(!JSON.stringify(statsRes).includes('sk-'));
 });
 
+test('proxy attributes subagent requests to real session id and parent session', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rerouter-subagent-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const now = Date.now();
+  const dbPath = path.join(tmp, 'opencode.db');
+  createOpenCodeDb(dbPath, now);
+  const db = new DatabaseSync(dbPath);
+  db.prepare('UPDATE session_v2 SET time_busy = ?, time_idle = NULL, time_updated = ? WHERE id = ?')
+    .run(now - 1000, now - 500, 'ses_pool_sub');
+  db.close();
+
+  const configPath = path.join(tmp, 'opencode.json');
+  fs.writeFileSync(configPath, JSON.stringify({
+    providers: {
+      'tokenrouter-pool': {
+        name: 'Rerouter',
+        settings: { baseURL: 'http://127.0.0.1:8787/v1' },
+        models: { 'deepseek/deepseek-v4.1-flash-1214-free': {} },
+      },
+    },
+  }));
+
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      setTimeout(() => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          id: 'ok',
+          choices: [],
+          usage: { prompt_tokens: 8, completion_tokens: 14, total_tokens: 22 },
+        }));
+      }, 150);
+    });
+  });
+  const upstreamPort = await listen(upstream);
+  t.after(() => close(upstream));
+
+  const config = { ...CONFIG, upstreamBaseUrl: `http://127.0.0.1:${upstreamPort}/v1` };
+  const pool = new KeyPool([{ id: 'account-2', apiKey: 'sk-pool-secret-key' }]);
+  const stats = createProxyStats();
+  const telemetry = new Telemetry();
+  const dashboard = createDashboard({
+    config,
+    pool,
+    telemetry,
+    stats,
+    opencodeConfigPath: configPath,
+    opencodeDbPath: dbPath,
+    refreshMs: 0,
+  });
+  const { server } = createProxyServer({ config, pool, stats, telemetry, dashboard });
+  const port = await listen(server);
+  t.after(() => close(server));
+  const base = `http://127.0.0.1:${port}`;
+
+  const chatPromise = fetch(`${base}/v1/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      // Real OpenCode sends the true session id separately from the affinity header.
+      'x-opencode-session': 'ses_pool_main',
+      'x-session-id': 'ses_affinity_hash',
+      'x-opencode-session-id': 'ses_pool_sub',
+      'x-opencode-parent-session-id': 'ses_pool_main',
+    },
+    body: JSON.stringify({
+      model: 'deepseek/deepseek-v4.1-flash-1214-free',
+      stream: false,
+      messages: [{ role: 'user', content: 'subagent secret prompt' }],
+    }),
+  });
+
+  let activeState = null;
+  for (let i = 0; i < 30; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const snapshot = await (await fetch(`${base}/dashboard/api/state`)).json();
+    if (snapshot.requests.active.length === 1) {
+      activeState = snapshot;
+      break;
+    }
+  }
+  assert.ok(activeState, 'request should be visible as active');
+  const activeRequest = activeState.requests.active[0];
+  assert.equal(activeRequest.sessionId, 'ses_pool_sub');
+  assert.equal(activeRequest.parentSessionId, 'ses_pool_main');
+  assert.equal(activeRequest.sessionTitle, 'Субагент пула');
+  assert.equal(activeRequest.sessionIsSubagent, true);
+  const activeSub = activeState.sessions.find((session) => session.id === 'ses_pool_sub');
+  const activeMain = activeState.sessions.find((session) => session.id === 'ses_pool_main');
+  assert.equal(activeSub.live, true);
+  assert.equal(activeSub.activeRequestCount, 1);
+  assert.equal(activeMain.activeRequestCount, 0);
+  assert.equal(activeState.providers.find((p) => p.id === 'tokenrouter-pool').liveSessionCount, 2);
+
+  const res = await chatPromise;
+  assert.equal(res.status, 200);
+  await res.text();
+
+  const finalState = await (await fetch(`${base}/dashboard/api/state`)).json();
+  assert.equal(finalState.requests.active.length, 0);
+  assert.equal(finalState.requests.recent.length, 1);
+  const finished = finalState.requests.recent[0];
+  assert.equal(finished.sessionId, 'ses_pool_sub');
+  assert.equal(finished.parentSessionId, 'ses_pool_main');
+  assert.equal(finished.sessionTitle, 'Субагент пула');
+  assert.equal(finished.sessionIsSubagent, true);
+  assert.equal(finished.usage.completionTokens, 14);
+  assert.ok(finished.tps > 0);
+
+  // Legacy clients that only send x-opencode-session still fall back to it.
+  const legacyRes = await fetch(`${base}/v1/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-opencode-session': 'ses_pool_main',
+    },
+    body: JSON.stringify({
+      model: 'deepseek/deepseek-v4.1-flash-1214-free',
+      stream: false,
+      messages: [{ role: 'user', content: 'legacy' }],
+    }),
+  });
+  assert.equal(legacyRes.status, 200);
+  await legacyRes.text();
+  const legacyState = await (await fetch(`${base}/dashboard/api/state`)).json();
+  const legacyRequest = legacyState.requests.recent[0];
+  assert.equal(legacyRequest.sessionId, 'ses_pool_main');
+  assert.equal(legacyRequest.parentSessionId, null);
+  assert.equal(legacyRequest.sessionIsSubagent, false);
+  assert.ok(!JSON.stringify(legacyState).includes('subagent secret prompt'));
+});
+
 test('streaming responses tap SSE usage without buffering and report TPS', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rerouter-sse-usage-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));

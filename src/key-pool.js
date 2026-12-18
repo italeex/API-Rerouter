@@ -5,32 +5,80 @@
  * All timestamps are epoch milliseconds. The pool never logs or returns apiKey
  * from snapshot(), so stats endpoints are safe to expose locally.
  */
+function createKey(entry) {
+  return {
+    id: entry.id,
+    apiKey: entry.apiKey,
+    enabled: entry.enabled !== false,
+    inFlight: 0,
+    cooldownUntil: 0,
+    quarantinedUntil: 0,
+    quarantineReason: null,
+    stats: {
+      attempts: 0,
+      successes: 0,
+      rateLimits: 0,
+      serverErrors: 0,
+      networkErrors: 0,
+      clientErrors: 0,
+      quarantines: 0,
+      lastStatus: null,
+      lastLatencyMs: null,
+      lastAttemptAt: 0,
+      lastUsedAt: 0,
+    },
+  };
+}
+
 export class KeyPool {
   constructor(keys, { now = Date.now() } = {}) {
-    this.keys = keys.map((entry) => ({
-      id: entry.id,
-      apiKey: entry.apiKey,
-      enabled: entry.enabled !== false,
-      inFlight: 0,
-      cooldownUntil: 0,
-      quarantinedUntil: 0,
-      quarantineReason: null,
-      stats: {
-        attempts: 0,
-        successes: 0,
-        rateLimits: 0,
-        serverErrors: 0,
-        networkErrors: 0,
-        clientErrors: 0,
-        quarantines: 0,
-        lastStatus: null,
-        lastLatencyMs: null,
-        lastAttemptAt: 0,
-        lastUsedAt: 0,
-      },
-    }));
+    this.keys = keys.map(createKey);
     this.rr = 0;
     this.now = now;
+    this.lastReload = null;
+  }
+
+  /**
+   * Hot-reload the key list without restarting the server. Existing keys with
+   * the same id and apiKey keep their runtime stats, cooldown, quarantine and
+   * in-flight state; new keys start fresh, removed keys disappear from the pool.
+   */
+  reload(entries, now = Date.now()) {
+    const previous = new Map(this.keys.map((key) => [key.id, key]));
+    const nextIds = new Set();
+    let added = 0;
+    let updated = 0;
+    let kept = 0;
+
+    const next = entries.map((entry) => {
+      nextIds.add(entry.id);
+      const existing = previous.get(entry.id);
+      if (existing && existing.apiKey === entry.apiKey) {
+        existing.enabled = entry.enabled !== false;
+        kept++;
+        return existing;
+      }
+      if (existing) updated++;
+      else added++;
+      return createKey(entry);
+    });
+
+    let removed = 0;
+    for (const id of previous.keys()) {
+      if (!nextIds.has(id)) removed++;
+    }
+
+    this.keys = next;
+    this.rr = next.length ? this.rr % next.length : 0;
+    this.lastReload = {
+      at: now,
+      added,
+      removed,
+      updated,
+      kept,
+      total: next.length,
+    };
+    return this.lastReload;
   }
 
   isAvailable(key, now = Date.now()) {
@@ -186,6 +234,6 @@ export class KeyPool {
         ...key.stats,
       };
     });
-    return { totalInFlight, keys };
+    return { totalInFlight, lastReload: this.lastReload, keys };
   }
 }

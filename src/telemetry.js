@@ -1,9 +1,11 @@
 /**
  * In-memory request telemetry for the Rerouter dashboard.
  *
- * Only request metadata is kept here: session id (from the x-opencode-session
- * header), model name, timing, status, attempts and key ids. Prompts, request
- * bodies, authorization headers and API keys are never stored.
+ * Only request metadata is kept here: session id (from the x-opencode-session-id
+ * header, the real session id including subagent sessions), parent session id
+ * (from x-opencode-parent-session-id), model name, timing, status, attempts,
+ * token usage and key ids. Prompts, request bodies, authorization headers and
+ * API keys are never stored.
  */
 const MAX_STRING = 180;
 
@@ -59,7 +61,7 @@ export function normalizeUsage(raw) {
 }
 
 export class Telemetry {
-  constructor({ maxRecent = 80, maxActive = 500 } = {}) {
+  constructor({ maxRecent = 200, maxActive = 500 } = {}) {
     this.maxRecent = maxRecent;
     this.maxActive = maxActive;
     this.active = new Map();
@@ -81,6 +83,7 @@ export class Telemetry {
       phase: 'queued',
       endpoint: '/v1/chat/completions',
       sessionId: clean(info.sessionId, 120),
+      parentSessionId: clean(info.parentSessionId, 120),
       model: clean(info.model, 120),
       stream: info.stream === true,
       userAgent: clean(info.userAgent, 160),
@@ -175,25 +178,84 @@ export class Telemetry {
   snapshot({ limit = 40, now = Date.now() } = {}) {
     const safeLimit = Math.max(0, Math.min(Number(limit) || 0, this.maxRecent));
     const windowMs = 60_000;
+    const windowStart = now - windowMs;
+    const round1 = (value) => Math.round(value * 10) / 10;
     let sampleCount = 0;
     let completionTokens = 0;
     let generationMs = 0;
+    let tokensInWindow = 0;
+    let overlapTotalMs = 0;
+    let earliestStart = Infinity;
+    const byKey = new Map();
+
     for (const record of this.recent) {
       if (!record.usage || !record.generationMs || record.generationMs <= 0) continue;
-      if ((record.endedAt || 0) < now - windowMs) continue;
+      const endedAt = record.endedAt || 0;
+      if (endedAt < windowStart) continue;
+      const tokens = record.usage.completionTokens || 0;
       sampleCount++;
-      completionTokens += record.usage.completionTokens || 0;
+      completionTokens += tokens;
       generationMs += record.generationMs;
+
+      const genStart = endedAt - record.generationMs;
+      const overlapStart = Math.max(genStart, windowStart);
+      const overlapEnd = Math.min(endedAt, now);
+      const overlapMs = Math.max(0, overlapEnd - overlapStart);
+      if (overlapMs <= 0) continue;
+
+      earliestStart = Math.min(earliestStart, overlapStart);
+      overlapTotalMs += overlapMs;
+      const weightedTokens = tokens * (overlapMs / record.generationMs);
+      tokensInWindow += weightedTokens;
+
+      if (record.keyId) {
+        const entry = byKey.get(record.keyId) || { tokens: 0, overlapMs: 0, requests: 0 };
+        entry.tokens += weightedTokens;
+        entry.overlapMs += overlapMs;
+        entry.requests++;
+        byKey.set(record.keyId, entry);
+      }
     }
+
+    const observedMs = earliestStart === Infinity
+      ? 0
+      : Math.min(windowMs, Math.max(1000, now - earliestStart));
+    const observedSec = observedMs / 1000;
+    const avg = completionTokens > 0 && generationMs > 0
+      ? round1(completionTokens / (generationMs / 1000))
+      : null;
+    const aggregate = observedSec > 0 && tokensInWindow > 0
+      ? round1(tokensInWindow / observedSec)
+      : null;
+    const concurrency = observedSec > 0 && overlapTotalMs > 0
+      ? round1(overlapTotalMs / observedMs)
+      : null;
+    const keys = observedSec > 0
+      ? [...byKey.entries()]
+        .map(([id, entry]) => ({
+          id,
+          tps: round1(entry.tokens / observedSec),
+          tokens: Math.round(entry.tokens),
+          streams: round1(entry.overlapMs / observedMs),
+          requests: entry.requests,
+        }))
+        .filter((entry) => entry.tokens > 0 || entry.tps > 0)
+        .sort((a, b) => b.tps - a.tps)
+      : [];
+
     const lastTps = this.recent.find((record) => typeof record.tps === 'number')?.tps ?? null;
     const tps = {
       windowMs,
+      observedMs: Math.round(observedMs),
       sampleCount,
       completionTokens,
-      avg: completionTokens > 0 && generationMs > 0
-        ? Math.round((completionTokens / (generationMs / 1000)) * 10) / 10
-        : null,
+      avg,
       last: lastTps,
+      aggregate,
+      concurrency,
+      activeKeys: keys.length,
+      speedup: aggregate != null && avg != null && avg > 0 ? round1(aggregate / avg) : null,
+      keys,
     };
     return {
       counts: {

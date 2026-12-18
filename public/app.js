@@ -111,7 +111,7 @@ const METRIC_DEFS = [
   { key: 'providers', label: 'Провайдеры в работе', accent: '#a78bfa', icon: 'providers' },
   { key: 'requests', label: 'Запросы Rerouter', accent: '#34d399', icon: 'requests' },
   { key: 'active', label: 'Активные запросы', accent: '#fbbf24', icon: 'active' },
-  { key: 'tps', label: 'Скорость (TPS)', accent: '#22d3ee', icon: 'speed' },
+  { key: 'tps', label: 'Суммарный TPS', accent: '#22d3ee', icon: 'speed' },
   { key: 'tokens', label: 'Токены live-сессий', accent: '#f472b6', icon: 'tokens' },
 ];
 
@@ -162,7 +162,12 @@ function updateMetrics() {
   const activeSessions = new Set(active.map((request) => request.sessionId).filter(Boolean)).size;
   const tps = data.tps || {};
   const avgTps = typeof tps.avg === 'number' ? tps.avg : null;
-  const lastTps = typeof tps.last === 'number' ? tps.last : null;
+  const aggregateTps = typeof tps.aggregate === 'number' ? tps.aggregate : null;
+  const concurrency = typeof tps.concurrency === 'number' ? tps.concurrency : null;
+  const activeKeys = tps.activeKeys || 0;
+  const tpsSub = aggregateTps != null
+    ? `поток ${avgTps != null ? avgTps.toFixed(1) : '—'} t/s · ×${concurrency != null ? concurrency.toFixed(1) : '—'} · ${activeKeys} кл.`
+    : 'ждём usage от модели';
   const tokens = visible.reduce(
     (acc, session) => {
       acc.total += session.tokens?.total || 0;
@@ -179,10 +184,8 @@ function updateMetrics() {
   setMetric('active', formatInt(active.length), active.length ? `в ${activeSessions} сессиях` : 'очередь пуста');
   setMetric(
     'tps',
-    avgTps != null ? `${avgTps.toFixed(1)} t/s` : '—',
-    lastTps != null
-      ? `последний ${lastTps.toFixed(1)} · ${formatInt(tps.sampleCount || 0)} за 60 с`
-      : 'ждём usage от модели',
+    aggregateTps != null ? `${aggregateTps.toFixed(1)} t/s` : '—',
+    tpsSub,
   );
   setMetric(
     'tokens',

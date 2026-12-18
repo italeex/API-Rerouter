@@ -1,12 +1,74 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { KeyPool } from '../src/key-pool.js';
+import { parseKeysText } from '../src/config.js';
 
 const KEYS = [
   { id: 'a', apiKey: 'sk-a' },
   { id: 'b', apiKey: 'sk-b' },
   { id: 'c', apiKey: 'sk-c' },
 ];
+
+test('reload keeps runtime state for unchanged keys and adds/removes/updates others', () => {
+  const pool = new KeyPool(KEYS);
+  const keyA = pool.keys[0];
+  pool.acquire(keyA, 1000);
+  pool.markSuccess(keyA, 42, 1000);
+  pool.markRateLimited(keyA, 5000, null, 1000);
+
+  const summary = pool.reload([
+    { id: 'a', apiKey: 'sk-a' },
+    { id: 'b', apiKey: 'sk-b-rotated' },
+    { id: 'd', apiKey: 'sk-d' },
+  ], 2000);
+
+  assert.deepEqual(summary, { at: 2000, added: 1, removed: 1, updated: 1, kept: 1, total: 3 });
+  assert.deepEqual(pool.keys.map((key) => key.id), ['a', 'b', 'd']);
+
+  const keptA = pool.keys[0];
+  assert.equal(keptA, keyA);
+  assert.equal(keptA.inFlight, 1);
+  assert.equal(keptA.stats.attempts, 1);
+  assert.equal(keptA.stats.successes, 1);
+  assert.equal(keptA.cooldownUntil, 6000);
+
+  const rotatedB = pool.keys[1];
+  assert.equal(rotatedB.apiKey, 'sk-b-rotated');
+  assert.equal(rotatedB.stats.attempts, 0);
+  assert.equal(pool.keys[2].id, 'd');
+
+  // a is still cooling until 6000, new keys b/d are available immediately.
+  assert.notEqual(pool.pick(2000)?.id, 'a');
+  assert.notEqual(pool.pick(6000)?.id, undefined);
+
+  const snapshot = pool.snapshot(2500);
+  assert.equal(snapshot.totalInFlight, 1);
+  assert.equal(snapshot.lastReload.at, 2000);
+  assert.ok(!JSON.stringify(snapshot).includes('sk-'));
+
+  // Disabling a key via reload preserves it but removes it from selection.
+  pool.reload([
+    { id: 'a', apiKey: 'sk-a', enabled: false },
+    { id: 'd', apiKey: 'sk-d' },
+  ], 7000);
+  assert.equal(pool.keys[0].enabled, false);
+  assert.equal(pool.pick(7000)?.id, 'd');
+});
+
+test('parseKeysText validates hot-reloaded keys without leaking secrets', () => {
+  assert.throws(() => parseKeysText('{bad json', 'keys.json'), /Failed to parse keys file/);
+  assert.throws(() => parseKeysText('{"keys":[]}', 'keys.json'), /non-empty/);
+  assert.throws(
+    () => parseKeysText(JSON.stringify([{ id: 'x', apiKey: '' }]), 'keys.json'),
+    /empty apiKey/,
+  );
+  assert.throws(
+    () => parseKeysText(JSON.stringify([{ id: 'x', apiKey: 'sk-secret-1' }, { id: 'x', apiKey: 'sk-secret-2' }]), 'keys.json'),
+    /Duplicate key id: "x"/,
+  );
+  const parsed = parseKeysText(JSON.stringify({ keys: [{ id: 'x', apiKey: 'sk-secret-value' }] }), 'keys.json');
+  assert.deepEqual(parsed, [{ id: 'x', apiKey: 'sk-secret-value', enabled: true }]);
+});
 
 test('pick balances in-flight requests by least-in-flight then round-robin', () => {
   const pool = new KeyPool(KEYS);

@@ -1100,6 +1100,18 @@ button.pool-chip:hover {
   background: currentColor;
 }
 
+.req-subagent {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: rgba(167, 139, 250, 0.13);
+  border: 1px dashed rgba(167, 139, 250, 0.38);
+  color: #c4b5fd;
+  font-family: var(--mono);
+  font-size: 9.5px;
+}
+
 .req-tps {
   color: #a5f3fc;
   font-family: var(--mono);
