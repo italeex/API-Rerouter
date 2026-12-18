@@ -1,7 +1,8 @@
 import http from 'node:http';
-import { Readable } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import { pipeline } from 'node:stream/promises';
-import { Telemetry } from './telemetry.js';
+import { Telemetry, normalizeUsage } from './telemetry.js';
 
 const RESPONSE_HEADER_ALLOWLIST = new Set([
   'content-type',
@@ -189,7 +190,83 @@ export function createProxyStats() {
     upstreamErrors: 0,
     rateLimitedAttempts: 0,
     queueWaits: 0,
+    tokens: {
+      prompt: 0,
+      completion: 0,
+      reasoning: 0,
+      cached: 0,
+      total: 0,
+    },
   };
+}
+
+/**
+ * Pass-through stream tap that observes the usage block in OpenAI-compatible
+ * responses (JSON body or the final SSE chunk) without buffering or altering
+ * the response bytes. Only usage counters are read; content is ignored.
+ */
+function createUsageTap(isEventStream) {
+  const decoder = new StringDecoder('utf8');
+  const maxRawChars = 2 * 1024 * 1024;
+  let lineTail = '';
+  let raw = '';
+  let usage = null;
+  let firstChunkAt = null;
+  let lastChunkAt = null;
+
+  function observeLine(line) {
+    if (!line.startsWith('data:')) return;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === '[DONE]' || !payload.includes('usage')) return;
+    try {
+      const parsed = JSON.parse(payload);
+      const next = normalizeUsage(parsed?.usage ?? parsed?.choices?.[0]?.usage);
+      if (next) usage = next;
+    } catch {
+      // Ignore malformed partial lines.
+    }
+  }
+
+  const tap = new Transform({
+    transform(chunk, encoding, callback) {
+      const at = Date.now();
+      if (firstChunkAt === null) firstChunkAt = at;
+      lastChunkAt = at;
+      const text = decoder.write(chunk);
+      if (isEventStream) {
+        lineTail += text;
+        let index;
+        while ((index = lineTail.indexOf('\n')) >= 0) {
+          observeLine(lineTail.slice(0, index).replace(/\r$/, ''));
+          lineTail = lineTail.slice(index + 1);
+        }
+        if (lineTail.length > 1024 * 1024) lineTail = lineTail.slice(-2048);
+      } else if (raw.length < maxRawChars) {
+        raw += text.length > maxRawChars ? text.slice(0, maxRawChars - raw.length) : text;
+      }
+      callback(null, chunk);
+    },
+    flush(callback) {
+      const at = Date.now();
+      if (firstChunkAt === null) firstChunkAt = at;
+      if (lastChunkAt === null) lastChunkAt = at;
+      const rest = decoder.end();
+      if (isEventStream) {
+        lineTail += rest;
+        if (lineTail.trim()) observeLine(lineTail.trim().replace(/\r$/, ''));
+      } else if (!usage && raw) {
+        try {
+          const parsed = JSON.parse(raw + rest);
+          usage = normalizeUsage(parsed?.usage);
+        } catch {
+          // Non-JSON responses simply carry no usage.
+        }
+      }
+      callback();
+    },
+  });
+  tap.summary = () => ({ usage, firstChunkAt, lastChunkAt });
+  return tap;
 }
 
 export function createProxyServer({
@@ -418,12 +495,27 @@ export function createProxyServer({
             return;
           }
 
+          const contentType = upstreamRes.headers.get('content-type') || '';
+          const isEventStream = contentType.includes('text/event-stream');
+          const tap = createUsageTap(isEventStream);
           try {
-            await pipeline(Readable.fromWeb(upstreamRes.body), res);
+            await pipeline(Readable.fromWeb(upstreamRes.body), tap, res);
             completedOk = true;
           } catch (err) {
             if (!res.destroyed) res.destroy(err);
           } finally {
+            const summary = tap.summary();
+            const endedAt = summary.lastChunkAt || Date.now();
+            const generationMs = isEventStream && summary.firstChunkAt
+              ? Math.max(1, endedAt - summary.firstChunkAt)
+              : Math.max(1, endedAt - attemptStarted);
+            if (summary.usage || summary.firstChunkAt) {
+              telemetry.setUsage(telemetryId, {
+                usage: summary.usage,
+                ttftMs: summary.firstChunkAt != null ? Math.max(0, summary.firstChunkAt - attemptStarted) : null,
+                generationMs,
+              });
+            }
             release();
           }
           return;
@@ -515,10 +607,17 @@ export function createProxyServer({
       stats.active--;
       const aborted = clientGone && !completedOk;
       if (aborted) stats.aborted++;
-      telemetry.finish(telemetryId, {
+      const finished = telemetry.finish(telemetryId, {
         status: res.headersSent ? res.statusCode : null,
         outcome: aborted ? 'aborted' : completedOk ? 'completed' : 'failed',
       });
+      if (finished?.usage) {
+        stats.tokens.prompt += finished.usage.promptTokens || 0;
+        stats.tokens.completion += finished.usage.completionTokens || 0;
+        stats.tokens.reasoning += finished.usage.reasoningTokens || 0;
+        stats.tokens.cached += finished.usage.cachedTokens || 0;
+        stats.tokens.total += finished.usage.totalTokens || 0;
+      }
     }
   }
 
@@ -546,9 +645,11 @@ export function createProxyServer({
     }
 
     if (url.pathname === '/stats' && req.method === 'GET') {
+      const tps = telemetry.snapshot({ limit: 0 }).tps;
       sendJson(res, 200, {
         uptimeMs: Date.now() - stats.startedAt,
         ...stats,
+        tps,
         keyPool: pool.snapshot(),
       });
       return;

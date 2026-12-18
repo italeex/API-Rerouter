@@ -20,6 +20,41 @@ function copyRecord(record) {
   return {
     ...record,
     keyIds: [...record.keyIds],
+    usage: record.usage ? { ...record.usage } : null,
+  };
+}
+
+function cleanNumber(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return Math.max(0, Math.round(value));
+}
+
+export function normalizeUsage(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const prompt = cleanNumber(raw.prompt_tokens ?? raw.input_tokens ?? raw.promptTokens);
+  const completion = cleanNumber(raw.completion_tokens ?? raw.output_tokens ?? raw.completionTokens);
+  const total = cleanNumber(raw.total_tokens ?? raw.totalTokens) ?? (
+    prompt != null || completion != null ? (prompt ?? 0) + (completion ?? 0) : null
+  );
+  if (prompt == null && completion == null && total == null) return null;
+  const reasoning = cleanNumber(
+    raw.completion_tokens_details?.reasoning_tokens ??
+    raw.reasoning_tokens ??
+    raw.output_tokens_details?.reasoning_tokens ??
+    raw.reasoningTokens,
+  ) ?? 0;
+  const cached = cleanNumber(
+    raw.prompt_tokens_details?.cached_tokens ??
+    raw.prompt_cache_hit_tokens ??
+    raw.input_tokens_details?.cached_tokens ??
+    raw.cachedTokens,
+  ) ?? 0;
+  return {
+    promptTokens: prompt ?? 0,
+    completionTokens: completion ?? 0,
+    totalTokens: total ?? 0,
+    reasoningTokens: reasoning,
+    cachedTokens: cached,
   };
 }
 
@@ -53,6 +88,10 @@ export class Telemetry {
       keyIds: [],
       attempts: 0,
       retries: 0,
+      usage: null,
+      tps: null,
+      ttftMs: null,
+      generationMs: null,
     };
 
     this.active.set(id, record);
@@ -90,6 +129,22 @@ export class Telemetry {
     this.update(id, { phase });
   }
 
+  setUsage(id, patch = {}) {
+    const record = this.active.get(id);
+    if (!record) return null;
+    const usage = normalizeUsage(patch.usage);
+    if (usage) record.usage = usage;
+    if (Number.isFinite(patch.ttftMs)) record.ttftMs = Math.max(0, Math.round(patch.ttftMs));
+    if (Number.isFinite(patch.generationMs)) record.generationMs = Math.max(1, Math.round(patch.generationMs));
+    const completion = record.usage?.completionTokens || 0;
+    if (completion > 0 && record.generationMs > 0) {
+      record.tps = Math.round((completion / (record.generationMs / 1000)) * 10) / 10;
+    } else if (Number.isFinite(patch.tps)) {
+      record.tps = Math.round(patch.tps * 10) / 10;
+    }
+    return record;
+  }
+
   finish(id, patch = {}) {
     const record = this.active.get(id);
     if (!record) return null;
@@ -117,13 +172,35 @@ export class Telemetry {
     return record;
   }
 
-  snapshot({ limit = 40 } = {}) {
+  snapshot({ limit = 40, now = Date.now() } = {}) {
     const safeLimit = Math.max(0, Math.min(Number(limit) || 0, this.maxRecent));
+    const windowMs = 60_000;
+    let sampleCount = 0;
+    let completionTokens = 0;
+    let generationMs = 0;
+    for (const record of this.recent) {
+      if (!record.usage || !record.generationMs || record.generationMs <= 0) continue;
+      if ((record.endedAt || 0) < now - windowMs) continue;
+      sampleCount++;
+      completionTokens += record.usage.completionTokens || 0;
+      generationMs += record.generationMs;
+    }
+    const lastTps = this.recent.find((record) => typeof record.tps === 'number')?.tps ?? null;
+    const tps = {
+      windowMs,
+      sampleCount,
+      completionTokens,
+      avg: completionTokens > 0 && generationMs > 0
+        ? Math.round((completionTokens / (generationMs / 1000)) * 10) / 10
+        : null,
+      last: lastTps,
+    };
     return {
       counts: {
         active: this.active.size,
         ...this.totals,
       },
+      tps,
       active: [...this.active.values()]
         .sort((a, b) => b.startedAt - a.startedAt)
         .map(copyRecord),

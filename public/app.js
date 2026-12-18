@@ -1,14 +1,12 @@
-import { el, formatInt, formatTokens, formatDuration, timeAgo, providerColor, METRIC_ICONS } from './util.js';
+import { el, formatInt, formatTokens, timeAgo, providerColor, METRIC_ICONS } from './util.js';
 import { createGraph } from './graph.js';
 import { createPanel } from './panel.js';
 
 const POLL_MS = 1500;
-const WINDOW_OPTIONS = [5, 30, 120, 1440];
 
 const state = {
   data: null,
   now: Date.now(),
-  windowMinutes: 30,
   search: '',
   selected: null,
   visibleSessions: [],
@@ -36,7 +34,6 @@ const dom = {
   graphLegend: document.getElementById('graphLegend'),
   graphWarning: document.getElementById('graphWarning'),
   searchInput: document.getElementById('searchInput'),
-  windowButtons: [...document.querySelectorAll('#windowFilter button')],
 };
 
 const graph = createGraph({
@@ -74,27 +71,7 @@ function selectSession(sessionId) {
     selectEntity('provider', data.rerouterProviderId || 'tokenrouter-pool');
     return;
   }
-
-  let windowChanged = false;
-  if (session.updatedAt && !session.busy && !(session.activeRequestCount > 0)) {
-    const ageMinutes = (state.now - session.updatedAt) / 60_000;
-    if (ageMinutes > state.windowMinutes) {
-      const next = WINDOW_OPTIONS.find((minutes) => minutes >= ageMinutes) || 1440;
-      if (next !== state.windowMinutes) {
-        state.windowMinutes = next;
-        syncWindowButtons();
-        windowChanged = true;
-      }
-    }
-  }
-
   state.selected = { type: 'session', id: sessionId };
-  if (windowChanged) {
-    computeVisibleSessions();
-    updateMetrics();
-    graph.syncLayout();
-    graph.fit(true);
-  }
   panel.render();
   graph.ensureVisible(nodeIdFor('session', sessionId));
 }
@@ -106,21 +83,23 @@ function clearSelection() {
   panel.render();
 }
 
+function liveProviders() {
+  return (state.data?.providers || []).filter((provider) => provider.live);
+}
+
 function computeVisibleSessions() {
   const data = state.data;
   if (!data) {
     state.visibleSessions = [];
     return;
   }
-  const windowMs = state.windowMinutes * 60_000;
   const activeSessionIds = new Set(
     (data.requests?.active || []).map((request) => request.sessionId).filter(Boolean),
   );
   state.visibleSessions = (data.sessions || [])
     .filter((session) => {
       if (session.archivedAt) return false;
-      if (session.busy || session.activeRequestCount > 0 || activeSessionIds.has(session.id)) return true;
-      return Boolean(session.updatedAt) && state.now - session.updatedAt <= windowMs;
+      return Boolean(session.live || session.busy || session.activeRequestCount > 0 || activeSessionIds.has(session.id));
     })
     .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 }
@@ -128,11 +107,12 @@ function computeVisibleSessions() {
 /* ---------- Metrics ---------- */
 
 const METRIC_DEFS = [
-  { key: 'sessions', label: 'Сессии в окне', accent: '#38bdf8', icon: 'sessions' },
-  { key: 'providers', label: 'Провайдеры', accent: '#a78bfa', icon: 'providers' },
+  { key: 'sessions', label: 'Активные сессии', accent: '#38bdf8', icon: 'sessions' },
+  { key: 'providers', label: 'Провайдеры в работе', accent: '#a78bfa', icon: 'providers' },
   { key: 'requests', label: 'Запросы Rerouter', accent: '#34d399', icon: 'requests' },
   { key: 'active', label: 'Активные запросы', accent: '#fbbf24', icon: 'active' },
-  { key: 'tokens', label: 'Токены в окне', accent: '#f472b6', icon: 'tokens' },
+  { key: 'tps', label: 'Скорость (TPS)', accent: '#22d3ee', icon: 'speed' },
+  { key: 'tokens', label: 'Токены live-сессий', accent: '#f472b6', icon: 'tokens' },
 ];
 
 function initMetrics() {
@@ -174,11 +154,15 @@ function updateMetrics() {
   const busy = visible.filter((session) => session.busy).length;
   const subagents = visible.filter((session) => session.isSubagent).length;
   const providers = data.providers || [];
-  const configured = providers.filter((provider) => provider.type === 'configured' || provider.type === 'rerouter').length;
-  const discovered = providers.filter((provider) => provider.type === 'discovered' || provider.type === 'builtin').length;
+  const live = liveProviders();
+  const hidden = Math.max(0, providers.length - live.length);
+  const configuredLive = live.filter((provider) => provider.type === 'configured' || provider.type === 'rerouter').length;
   const stats = data.proxy?.stats || {};
   const active = data.requests?.active || [];
   const activeSessions = new Set(active.map((request) => request.sessionId).filter(Boolean)).size;
+  const tps = data.tps || {};
+  const avgTps = typeof tps.avg === 'number' ? tps.avg : null;
+  const lastTps = typeof tps.last === 'number' ? tps.last : null;
   const tokens = visible.reduce(
     (acc, session) => {
       acc.total += session.tokens?.total || 0;
@@ -190,9 +174,16 @@ function updateMetrics() {
   );
 
   setMetric('sessions', formatInt(visible.length), `${busy} в работе · ${subagents} суб.`);
-  setMetric('providers', formatInt(providers.length), `${configured} в конфиге · ${discovered} найдено`);
+  setMetric('providers', formatInt(live.length), `${hidden} скрыто · ${configuredLive} в конфиге`);
   setMetric('requests', formatInt(stats.requests || 0), `${formatInt(stats.completed || 0)} ок · ${formatInt(stats.failed || 0)} ош.`);
   setMetric('active', formatInt(active.length), active.length ? `в ${activeSessions} сессиях` : 'очередь пуста');
+  setMetric(
+    'tps',
+    avgTps != null ? `${avgTps.toFixed(1)} t/s` : '—',
+    lastTps != null
+      ? `последний ${lastTps.toFixed(1)} · ${formatInt(tps.sampleCount || 0)} за 60 с`
+      : 'ждём usage от модели',
+  );
   setMetric(
     'tokens',
     formatTokens(tokens.total),
@@ -206,7 +197,7 @@ function updateLegend() {
   const data = state.data;
   if (!data) return;
   const items = [];
-  for (const provider of data.providers || []) {
+  for (const provider of liveProviders()) {
     const color = providerColor(provider.id);
     items.push(el(
       'span',
@@ -225,7 +216,7 @@ function updateWarnings() {
   const data = state.data;
   const warnings = [...(data?.warnings || [])];
   if (data?.sources?.database === 'missing') {
-    warnings.push('База сессий OpenCode не найдена — показаны только провайдеры и трафик Rerouter.');
+    warnings.push('База сессий OpenCode не найдена — live-сессии недоступны, видны только запросы Rerouter.');
   }
   dom.graphWarning.hidden = warnings.length === 0;
   dom.graphWarning.textContent = warnings.join(' · ');
@@ -236,14 +227,14 @@ function updateEmptyState() {
   if (!data) {
     dom.graphEmpty.classList.remove('is-hidden');
     dom.emptyTitle.textContent = 'Загрузка графа…';
-    dom.emptyText.textContent = 'Читаем сессии OpenCode и состояние Rerouter';
+    dom.emptyText.textContent = 'Читаем активные сессии OpenCode и состояние Rerouter';
     return;
   }
-  const hasNodes = state.visibleSessions.length > 0 || (data.providers || []).length > 0;
+  const hasNodes = state.visibleSessions.length > 0 || liveProviders().length > 0;
   dom.graphEmpty.classList.toggle('is-hidden', hasNodes);
   if (!hasNodes) {
-    dom.emptyTitle.textContent = 'Пока пусто';
-    dom.emptyText.textContent = 'Запусти сессию в OpenCode или добавь провайдера — узлы появятся автоматически.';
+    dom.emptyTitle.textContent = 'Сейчас никто не работает';
+    dom.emptyText.textContent = 'На графе только провайдеры и сессии, которые используются прямо сейчас. Запусти запрос или сессию в OpenCode — узлы появятся сами.';
   }
 }
 
@@ -275,6 +266,7 @@ async function poll() {
     const now = Date.now();
     const isFirst = state.data === null;
     const prevSignature = state.providerSignature;
+    const wasEmpty = state.visibleSessions.length === 0;
     const newRecent = [];
     if (!isFirst && state.recentRequestIds) {
       for (const request of data.requests?.recent || []) {
@@ -285,7 +277,10 @@ async function poll() {
     state.data = data;
     state.now = now;
     state.recentRequestIds = new Set((data.requests?.recent || []).map((request) => request.id));
-    state.providerSignature = (data.providers || []).map((provider) => provider.id).join('|');
+    state.providerSignature = (data.providers || [])
+      .filter((provider) => provider.live)
+      .map((provider) => provider.id)
+      .join('|');
 
     computeVisibleSessions();
     updateMetrics();
@@ -294,7 +289,7 @@ async function poll() {
     if (isFirst || prevSignature !== state.providerSignature) updateLegend();
 
     graph.syncLayout();
-    if (isFirst) {
+    if (isFirst || (wasEmpty && (state.visibleSessions.length > 0 || liveProviders().length > 0))) {
       graph.fit(false);
     } else {
       for (const request of newRecent) graph.triggerRequest(request);
@@ -317,12 +312,6 @@ async function poll() {
 
 /* ---------- UI events ---------- */
 
-function syncWindowButtons() {
-  for (const button of dom.windowButtons) {
-    button.classList.toggle('is-active', Number(button.dataset.minutes) === state.windowMinutes);
-  }
-}
-
 function handleControl(action, button) {
   if (action === 'zoom-in') {
     graph.zoomBy(1.25);
@@ -342,20 +331,6 @@ function handleControl(action, button) {
 }
 
 function bindUi() {
-  for (const button of dom.windowButtons) {
-    button.addEventListener('click', () => {
-      const minutes = Number(button.dataset.minutes);
-      if (!minutes || minutes === state.windowMinutes) return;
-      state.windowMinutes = minutes;
-      syncWindowButtons();
-      computeVisibleSessions();
-      updateMetrics();
-      graph.syncLayout();
-      graph.fit(true);
-      panel.render();
-    });
-  }
-
   dom.searchInput.addEventListener('input', () => {
     state.search = dom.searchInput.value;
     graph.refreshSearch();
@@ -383,7 +358,6 @@ function bindUi() {
 function init() {
   initMetrics();
   bindUi();
-  syncWindowButtons();
   graph.init();
   panel.render();
   updateClock();

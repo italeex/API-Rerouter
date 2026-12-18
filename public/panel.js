@@ -108,6 +108,27 @@ export function createPanel({ container, state, onSelectSession, onSelectProvide
     if (Number(request.attempts) > 1) {
       meta.push(el('span', null, `попыток: ${request.attempts}`));
     }
+    const usage = request.usage;
+    if (usage && usage.completionTokens > 0) {
+      const details = [];
+      if (usage.promptTokens) details.push(`вход ${formatInt(usage.promptTokens)}`);
+      if (usage.reasoningTokens) details.push(`reasoning ${formatInt(usage.reasoningTokens)}`);
+      if (usage.cachedTokens) details.push(`кэш ${formatInt(usage.cachedTokens)}`);
+      if (request.ttftMs != null) details.push(`TTFT ${formatDuration(request.ttftMs)}`);
+      if (request.generationMs != null) details.push(`генерация ${formatDuration(request.generationMs)}`);
+      meta.push(el(
+        'span',
+        { class: 'req-tokens', title: details.join(' · ') },
+        `${formatTokens(usage.completionTokens)} ток.`,
+      ));
+    }
+    if (typeof request.tps === 'number') {
+      meta.push(el(
+        'span',
+        { class: 'req-tps', title: 'Скорость генерации: выходные токены / время генерации' },
+        `${request.tps.toFixed(1)} t/s`,
+      ));
+    }
     if (isActive) {
       const now = state.now || Date.now();
       const elapsed = Math.max(0, now - request.startedAt);
@@ -237,7 +258,8 @@ export function createPanel({ container, state, onSelectSession, onSelectProvide
 
   function miniSession(session, color = null) {
     const sessionColor = color || providerColor(session.providerId);
-    const dotColor = session.busy || session.recent ? sessionColor : '#64748b';
+    const isLiveBusy = Boolean(session.busy || session.activeRequestCount > 0);
+    const dotColor = isLiveBusy ? sessionColor : '#64748b';
     const metaParts = [shortModel(session.modelId)];
     if (session.agent) metaParts.push(session.agent);
     if (session.isSubagent) metaParts.push('субагент');
@@ -250,7 +272,7 @@ export function createPanel({ container, state, onSelectSession, onSelectProvide
         onClick: () => onSelectSession?.(session.id),
       },
       el('span', {
-        class: `mini-session-dot${session.busy ? ' is-busy' : ''}`,
+        class: `mini-session-dot${isLiveBusy ? ' is-busy' : ''}`,
         style: { '--session-color': dotColor },
       }),
       el(
@@ -357,11 +379,11 @@ export function createPanel({ container, state, onSelectSession, onSelectProvide
     out.push(el(
       'div',
       { class: 'stat-grid' },
-      statBox('СЕССИИ', formatInt(provider.sessionCount || 0), `${formatInt(provider.subagentSessions || 0)} субагентов`),
+      statBox('АКТИВНЫЕ СЕССИИ', formatInt(provider.liveSessionCount || 0), `${formatInt(provider.sessionCount || 0)} всего в базе`),
       statBox('В РАБОТЕ', formatInt(provider.busySessions || 0), `${formatInt(provider.activeRequests || 0)} активных запросов`),
       statBox('МОДЕЛИ', formatInt(modelCount), provider.observedModelCount ? `наблюдается: ${provider.observedModelCount}` : 'в конфиге'),
       statBox(
-        'ТОКЕНЫ',
+        'ТОКЕНЫ ЗА ВСЁ ВРЕМЯ',
         formatTokens(provider.tokens?.total || 0),
         `${formatTokens(provider.tokens?.input || 0)} вход · ${formatTokens(provider.tokens?.output || 0)} выход`,
       ),
@@ -388,6 +410,9 @@ export function createPanel({ container, state, onSelectSession, onSelectProvide
     const isRerouter = provider.type === 'rerouter' || provider.id === rerouterId();
     if (isRerouter) {
       const stats = dataObj.proxy?.stats || {};
+      const tps = dataObj.tps || {};
+      const avgTps = typeof tps.avg === 'number' ? tps.avg : null;
+      const lastTps = typeof tps.last === 'number' ? tps.last : null;
       out.push(sectionLabel('Сводка Rerouter'));
       out.push(el(
         'div',
@@ -396,6 +421,18 @@ export function createPanel({ container, state, onSelectSession, onSelectProvide
         statBox('ЗАВЕРШЕНО', formatInt(stats.completed || 0), `ошибок: ${formatInt(stats.failed || 0)}`),
         statBox('ПОВТОРЫ', formatInt(stats.retries || 0), `429: ${formatInt(stats.rateLimitedAttempts || 0)}`),
         statBox('ОЧЕРЕДЬ', formatInt(stats.queueWaits || 0), `отменено: ${formatInt(stats.aborted || 0)}`),
+        statBox(
+          'СКОРОСТЬ',
+          avgTps != null ? `${avgTps.toFixed(1)} t/s` : '—',
+          avgTps != null
+            ? `средняя за 60 с · последний ${lastTps != null ? `${lastTps.toFixed(1)} t/s` : '—'}`
+            : 'ждём usage от модели',
+        ),
+        statBox(
+          'ТОКЕНЫ',
+          formatTokens(stats.tokens?.total || 0),
+          `вход ${formatTokens(stats.tokens?.prompt || 0)} · выход ${formatTokens(stats.tokens?.completion || 0)}`,
+        ),
       ));
 
       const keys = dataObj.proxy?.pool?.keys || [];
@@ -443,7 +480,7 @@ export function createPanel({ container, state, onSelectSession, onSelectProvide
         sessions.slice(0, 60).map((session) => miniSession(session, color)),
       ));
     } else {
-      out.push(feedEmptyLine('В выбранном окне активности нет сессий этого провайдера.'));
+      out.push(feedEmptyLine('Прямо сейчас активных сессий этого провайдера нет.'));
     }
 
     return out;

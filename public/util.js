@@ -34,6 +34,7 @@ export const METRIC_ICONS = {
   requests: '<svg viewBox="0 0 24 24" fill="none"><path d="M13.2 3.2 5.7 13h5.1l-.9 7.8L18.3 10h-5.4l.3-6.8Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>',
   active: '<svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="2.4" fill="currentColor"/><circle cx="12" cy="12" r="5.2" stroke="currentColor" stroke-width="1.5" opacity=".75"/><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.3" stroke-dasharray="3 3.5" opacity=".45"/></svg>',
   tokens: '<svg viewBox="0 0 24 24" fill="none"><ellipse cx="12" cy="6.4" rx="6.8" ry="3" stroke="currentColor" stroke-width="1.6"/><path d="M5.2 6.4v5.3c0 1.7 3 3 6.8 3s6.8-1.3 6.8-3V6.4M5.2 11.7V17c0 1.7 3 3 6.8 3s6.8-1.3 6.8-3v-5.3" stroke="currentColor" stroke-width="1.6"/></svg>',
+  speed: '<svg viewBox="0 0 24 24" fill="none"><path d="M4.3 16.3a8.7 8.7 0 1 1 15.4 0" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="m12 13.6 4.1-4.3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="12" cy="14.2" r="1.7" fill="currentColor"/></svg>',
 };
 
 export function el(tag, attrs = null, ...children) {

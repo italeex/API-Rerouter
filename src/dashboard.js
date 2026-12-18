@@ -369,6 +369,8 @@ function buildProvidersAndSessions({ configured, sessions, now, config, telemetr
       activeRequests: 0,
       sessionCount: 0,
       busySessions: 0,
+      liveSessionCount: 0,
+      live: false,
       subagentSessions: 0,
       tokens: { input: 0, output: 0, total: 0 },
       latestActivityAt: null,
@@ -395,6 +397,8 @@ function buildProvidersAndSessions({ configured, sessions, now, config, telemetr
         activeRequests: 0,
         sessionCount: 0,
         busySessions: 0,
+        liveSessionCount: 0,
+        live: false,
         subagentSessions: 0,
         tokens: { input: 0, output: 0, total: 0 },
         latestActivityAt: null,
@@ -421,6 +425,8 @@ function buildProvidersAndSessions({ configured, sessions, now, config, telemetr
       activeRequests: 0,
       sessionCount: 0,
       busySessions: 0,
+      liveSessionCount: 0,
+      live: false,
       subagentSessions: 0,
       tokens: { input: 0, output: 0, total: 0 },
       latestActivityAt: null,
@@ -449,15 +455,18 @@ function buildProvidersAndSessions({ configured, sessions, now, config, telemetr
         (!session.idleAt || session.busyAt > session.idleAt) &&
         Boolean(session.updatedAt) &&
         now - session.updatedAt <= 15 * 60 * 1000;
+      const activeRequestCount = activeBySession.get(session.id) || 0;
+      const live = busy || activeRequestCount > 0;
       const state = busy ? 'busy' : recent ? 'recent' : 'idle';
       return {
         ...session,
         providerName: provider?.name || friendlyProviderName(session.providerId),
         state,
         busy,
+        live,
         recent,
         updatedAgoMs: session.updatedAt ? Math.max(0, now - session.updatedAt) : null,
-        activeRequestCount: activeBySession.get(session.id) || 0,
+        activeRequestCount,
       };
     })
     .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
@@ -467,6 +476,7 @@ function buildProvidersAndSessions({ configured, sessions, now, config, telemetr
     if (!provider) continue;
     provider.sessionCount++;
     if (session.busy) provider.busySessions++;
+    if (session.live) provider.liveSessionCount++;
     if (session.isSubagent) provider.subagentSessions++;
     provider.tokens.input += session.tokens.input;
     provider.tokens.output += session.tokens.output;
@@ -480,6 +490,7 @@ function buildProvidersAndSessions({ configured, sessions, now, config, telemetr
 
   for (const provider of providerMap.values()) {
     provider.activeRequests = activeByProvider.get(provider.id) || 0;
+    provider.live = provider.liveSessionCount > 0 || provider.activeRequests > 0;
   }
 
   // Stable order: Rerouter first, then configured/discovered by first appearance.
@@ -630,9 +641,11 @@ export function createDashboard({
 
     const totals = {
       sessions: sessions.length,
+      liveSessions: sessions.filter((session) => session.live).length,
       busySessions: sessions.filter((session) => session.busy).length,
       subagentSessions: sessions.filter((session) => session.isSubagent).length,
       providers: providers.length,
+      liveProviders: providers.filter((provider) => provider.live).length,
       tokens: sessions.reduce(
         (acc, session) => {
           acc.input += session.tokens.input;
@@ -660,6 +673,7 @@ export function createDashboard({
       rerouterProviderId: rerouterId,
       defaultProviderId: configSnapshot.defaultProviderId || null,
       defaultModel: configSnapshot.defaultModel || null,
+      tps: telemetrySnapshot.tps,
       totals,
       providers,
       sessions,

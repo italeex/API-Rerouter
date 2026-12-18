@@ -51,11 +51,9 @@
         <canvas id="graph" aria-label="Граф связей сессий OpenCode и провайдеров"></canvas>
 
         <div class="graph-topbar">
-          <div class="window-filter" id="windowFilter" role="group" aria-label="Окно активности">
-            <button type="button" data-minutes="5">5 мин</button>
-            <button type="button" data-minutes="30">30 мин</button>
-            <button type="button" data-minutes="120">2 ч</button>
-            <button type="button" data-minutes="1440">24 ч</button>
+          <div class="live-scope" title="На графе только провайдеры и сессии, которые используются прямо сейчас">
+            <span class="live-scope-dot"></span>
+            Только live · сейчас
           </div>
           <label class="search-field">
             <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
@@ -102,7 +100,7 @@
             <span class="orbit-core"></span>
           </div>
           <div class="empty-title" id="emptyTitle">Загрузка графа…</div>
-          <div class="empty-text" id="emptyText">Читаем сессии OpenCode и состояние Rerouter</div>
+          <div class="empty-text" id="emptyText">Читаем активные сессии OpenCode и состояние Rerouter</div>
         </div>
 
         <div class="node-tooltip" id="nodeTooltip" hidden></div>

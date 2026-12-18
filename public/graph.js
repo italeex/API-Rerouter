@@ -106,9 +106,13 @@ export function createGraph({ state, canvas, shell, tooltip, onSelect, onClearSe
     }
   }
 
+  function visibleProviders() {
+    return (state.data?.providers || []).filter((provider) => provider.live);
+  }
+
   function syncLayout() {
     if (!viewport.width) resizeCanvas();
-    const providers = state.data?.providers || [];
+    const providers = visibleProviders();
     const sessions = state.visibleSessions || [];
     const counts = new Map();
     for (const session of sessions) {
@@ -394,7 +398,7 @@ export function createGraph({ state, canvas, shell, tooltip, onSelect, onClearSe
   }
 
   function relayout() {
-    const providers = state.data?.providers || [];
+    const providers = visibleProviders();
     const anchors = computeAnchors(providers);
     for (const node of nodes.values()) {
       node.fixed = false;
@@ -446,7 +450,7 @@ export function createGraph({ state, canvas, shell, tooltip, onSelect, onClearSe
           node.anchor = { x: node.anchor.x * sx, y: node.anchor.y * sy };
         }
       }
-      const anchors = computeAnchors(state.data?.providers || []);
+      const anchors = computeAnchors(visibleProviders());
       for (const node of nodes.values()) {
         if (node.kind === 'provider' && !node.fixed && anchors.has(node.id)) {
           node.anchor = { ...anchors.get(node.id) };

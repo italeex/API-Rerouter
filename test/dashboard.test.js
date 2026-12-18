@@ -192,10 +192,24 @@ test('dashboard discovers providers and sessions, serves assets, and omits secre
   const main = state.sessions.find((session) => session.id === 'ses_pool_main');
   assert.equal(main.title, 'Сессия через Rerouter');
   assert.equal(main.busy, true);
+  assert.equal(main.live, true);
   assert.equal(main.tokens.total, 1540);
   const sub = state.sessions.find((session) => session.id === 'ses_pool_sub');
   assert.equal(sub.isSubagent, true);
   assert.equal(sub.parentId, 'ses_pool_main');
+  assert.equal(sub.live, false);
+  const builtinSession = state.sessions.find((session) => session.id === 'ses_builtin');
+  assert.equal(builtinSession.live, false);
+  // Only providers with live sessions/active requests are marked live.
+  assert.equal(rerouter.live, true);
+  assert.equal(rerouter.liveSessionCount, 1);
+  const tokenrouter = state.providers.find((provider) => provider.id === 'tokenrouter');
+  assert.equal(tokenrouter.live, false);
+  assert.equal(builtin.live, false);
+  assert.equal(state.totals.liveSessions, 1);
+  assert.equal(state.totals.liveProviders, 1);
+  assert.ok(state.tps);
+  assert.equal(state.tps.avg, null);
 
   const missing = await fetch(`${base}/dashboard/missing`);
   assert.equal(missing.status, 404);
@@ -225,7 +239,16 @@ test('telemetry captures active and completed requests with session details only
     req.on('end', () => {
       setTimeout(() => {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ id: 'ok', choices: [] }));
+        res.end(JSON.stringify({
+          id: 'ok',
+          choices: [],
+          usage: {
+            prompt_tokens: 12,
+            completion_tokens: 20,
+            total_tokens: 32,
+            completion_tokens_details: { reasoning_tokens: 5 },
+          },
+        }));
       }, 180);
     });
   });
@@ -293,4 +316,121 @@ test('telemetry captures active and completed requests with session details only
   assert.equal(finished.endedAt - finished.startedAt, finished.durationMs);
   assert.equal(finished.keyId, 'account-2');
   assert.equal(finished.attempts, 1);
+  assert.deepEqual(finished.usage, {
+    promptTokens: 12,
+    completionTokens: 20,
+    totalTokens: 32,
+    reasoningTokens: 5,
+    cachedTokens: 0,
+  });
+  assert.ok(finished.tps > 0);
+  assert.ok(finished.ttftMs != null);
+  assert.ok(finished.generationMs >= 150);
+  assert.equal(afterState.tps.last, finished.tps);
+  assert.equal(afterState.tps.sampleCount, 1);
+  assert.ok(afterState.tps.avg > 0);
+  assert.equal(afterState.proxy.stats.tokens.prompt, 12);
+  assert.equal(afterState.proxy.stats.tokens.completion, 20);
+  assert.equal(afterState.proxy.stats.tokens.reasoning, 5);
+  assert.equal(afterState.proxy.stats.tokens.total, 32);
+
+  const statsRes = await (await fetch(`${base}/stats`)).json();
+  assert.equal(statsRes.tokens.completion, 20);
+  assert.equal(statsRes.tps.last, finished.tps);
+  assert.ok(!JSON.stringify(statsRes).includes('sk-'));
+});
+
+test('streaming responses tap SSE usage without buffering and report TPS', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rerouter-sse-usage-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const now = Date.now();
+  const dbPath = path.join(tmp, 'opencode.db');
+  createOpenCodeDb(dbPath, now);
+  const configPath = path.join(tmp, 'opencode.json');
+  fs.writeFileSync(configPath, JSON.stringify({
+    providers: {
+      'tokenrouter-pool': {
+        name: 'Rerouter',
+        settings: { baseURL: 'http://127.0.0.1:8787/v1' },
+        models: { 'deepseek/deepseek-v4.1-flash-1214-free': {} },
+      },
+    },
+  }));
+
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+      res.write('data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n');
+      setTimeout(() => {
+        res.write('data: {"choices":[{"delta":{"content":"hello"}}]}\n\n');
+        res.write('data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":25,"total_tokens":35,"completion_tokens_details":{"reasoning_tokens":7},"prompt_cache_hit_tokens":4}}\n\n');
+        res.end('data: [DONE]\n\n');
+      }, 160);
+    });
+  });
+  const upstreamPort = await listen(upstream);
+  t.after(() => close(upstream));
+
+  const config = { ...CONFIG, upstreamBaseUrl: `http://127.0.0.1:${upstreamPort}/v1` };
+  const pool = new KeyPool([{ id: 'account-2', apiKey: 'sk-pool-secret-key' }]);
+  const stats = createProxyStats();
+  const telemetry = new Telemetry();
+  const dashboard = createDashboard({
+    config,
+    pool,
+    telemetry,
+    stats,
+    opencodeConfigPath: configPath,
+    opencodeDbPath: dbPath,
+    refreshMs: 0,
+  });
+  const { server } = createProxyServer({ config, pool, stats, telemetry, dashboard });
+  const port = await listen(server);
+  t.after(() => close(server));
+  const base = `http://127.0.0.1:${port}`;
+
+  const started = Date.now();
+  const res = await fetch(`${base}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-opencode-session': 'ses_pool_main' },
+    body: JSON.stringify({
+      model: 'deepseek/deepseek-v4.1-flash-1214-free',
+      stream: true,
+      messages: [{ role: 'user', content: 'stream test prompt' }],
+    }),
+  });
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/event-stream/);
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  const first = await reader.read();
+  const firstText = decoder.decode(first.value, { stream: true });
+  // First chunk must arrive before the delayed upstream tail (no buffering).
+  assert.ok(Date.now() - started < 140);
+  assert.match(firstText, /role/);
+  let rest = '';
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    rest += decoder.decode(value, { stream: true });
+  }
+  assert.match(rest, /\[DONE\]/);
+
+  const afterState = await (await fetch(`${base}/dashboard/api/state`)).json();
+  assert.equal(afterState.requests.recent.length, 1);
+  const finished = afterState.requests.recent[0];
+  assert.equal(finished.stream, true);
+  assert.equal(finished.outcome, 'completed');
+  assert.deepEqual(finished.usage, {
+    promptTokens: 10,
+    completionTokens: 25,
+    totalTokens: 35,
+    reasoningTokens: 7,
+    cachedTokens: 4,
+  });
+  assert.ok(finished.generationMs >= 120);
+  assert.ok(finished.tps > 0);
+  assert.equal(afterState.tps.last, finished.tps);
+  assert.ok(!JSON.stringify(afterState).includes('stream test prompt'));
 });
