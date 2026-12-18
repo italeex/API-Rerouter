@@ -329,7 +329,7 @@ test('health, stats, models and 404/405 endpoints behave sensibly', async () => 
   try {
     const health = await (await fetch(`${proxy.baseUrl}/health`)).json();
     assert.equal(health.ok, true);
-    assert.equal(health.service, 'tokenrouter-key-pool');
+    assert.equal(health.service, 'Rerouter');
     assert.equal(health.keys, 2);
 
     const models = await (await fetch(`${proxy.baseUrl}/v1/models`, { headers: { authorization: 'Bearer dummy' } })).json();

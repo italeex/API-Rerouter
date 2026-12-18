@@ -500,7 +500,7 @@ export function createProxyServer({ config, pool, fetchImpl = globalThis.fetch }
     if (url.pathname === '/health' && req.method === 'GET') {
       sendJson(res, 200, {
         ok: true,
-        service: 'tokenrouter-key-pool',
+        service: 'Rerouter',
         keys: pool.keys.length,
         enabledKeys: pool.keys.filter((key) => key.enabled).length,
       });

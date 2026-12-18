@@ -1,6 +1,6 @@
-# tokenrouter-key-pool
+# Rerouter
 
-Локальный OpenAI-совместимый прокси, который объединяет несколько API-ключей TokenRouter в общий пул. Нужен, чтобы параллельные агенты и субагенты OpenCode распределялись по разным ключам (и аккаунтам), а не упирались в RPM/TPM-лимит одного ключа.
+Локальный OpenAI-совместимый прокси Rerouter, который объединяет несколько API-ключей TokenRouter в общий пул. Нужен, чтобы параллельные агенты и субагенты OpenCode распределялись по разным ключам (и аккаунтам), а не упирались в RPM/TPM-лимит одного ключа.
 
 Прокси не ускоряет один отдельный запрос — он увеличивает совокупную пропускную способность при параллельной работе. Ключи должны иметь независимые лимиты (лучше — с разных аккаунтов TokenRouter).
 
@@ -68,7 +68,7 @@ npm start
 
 - `POST /v1/chat/completions` — основной эндпоинт, поддерживает обычные ответы и `stream: true`.
 - `GET /v1/models` — проксируется в TokenRouter через любой доступный ключ.
-- `GET /health` — `{ "ok": true, "keys": 2, "enabledKeys": 2 }`.
+- `GET /health` — `{ "ok": true, "service": "Rerouter", "keys": 2, "enabledKeys": 2 }`.
 - `GET /stats` — статистика запросов и состояние каждого ключа: `attempts`, `successes`, `rateLimits`, `serverErrors`, `clientErrors`, `lastStatus`, `lastLatencyMs`, `cooldownRemainingMs`, `quarantined` и т.д.
 
 Авторизация клиента (заголовок `Authorization`) прокси не проверяет: он всегда подставляет ключ из пула. Поэтому наружу прокси публиковать не стоит — только `127.0.0.1`.
@@ -79,7 +79,7 @@ npm start
 
 ```json
 "tokenrouter-pool": {
-  "name": "TokenRouter Pool",
+  "name": "Rerouter",
   "package": "@opencode/ai/providers/openai-compatible",
   "settings": {
     "baseURL": "http://127.0.0.1:8787/v1",
