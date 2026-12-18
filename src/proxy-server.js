@@ -506,9 +506,10 @@ export function createProxyServer({
           } finally {
             const summary = tap.summary();
             const endedAt = summary.lastChunkAt || Date.now();
-            const generationMs = isEventStream && summary.firstChunkAt
-              ? Math.max(1, endedAt - summary.firstChunkAt)
-              : Math.max(1, endedAt - attemptStarted);
+            // Reasoning tokens are generated before the first visible chunk, so
+            // per-request TPS divides all completion tokens by the full upstream
+            // response time (TTFT is reported separately).
+            const generationMs = Math.max(1, endedAt - attemptStarted);
             if (summary.usage || summary.firstChunkAt) {
               telemetry.setUsage(telemetryId, {
                 usage: summary.usage,
