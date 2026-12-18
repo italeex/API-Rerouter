@@ -1,0 +1,11 @@
+node_modules/
+keys.json
+keys.local.json
+keys.*.json
+!keys.example.json
+.env
+.env.*
+.scratch/
+.tmp/
+.opencode/
+*.log

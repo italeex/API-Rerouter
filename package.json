@@ -1,0 +1,14 @@
+{
+  "name": "tokenrouter-key-pool",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local OpenAI-compatible proxy that pools multiple TokenRouter API keys for higher aggregate throughput",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test"
+  }
+}
