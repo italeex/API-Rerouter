@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { appendFileSync } from 'node:fs';
 import { Readable, Transform } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { pipeline } from 'node:stream/promises';
@@ -188,6 +189,8 @@ export function createProxyStats() {
     aborted: 0,
     retries: 0,
     upstreamErrors: 0,
+    repairedStreams: 0,
+    hedgedAttempts: 0,
     rateLimitedAttempts: 0,
     queueWaits: 0,
     tokens: {
@@ -198,6 +201,187 @@ export function createProxyStats() {
       total: 0,
     },
   };
+}
+
+const EMPTY_SSE_BUFFER_LIMIT_BYTES = 1024 * 1024;
+
+function hasNonEmptyValue(value) {
+  if (typeof value === 'string') return value.length > 0;
+  if (Array.isArray(value)) return value.length > 0;
+  if (value && typeof value === 'object') return Object.keys(value).length > 0;
+  return false;
+}
+
+function isMeaningfulSsePayload(payload) {
+  let parsed;
+  try {
+    parsed = JSON.parse(payload);
+  } catch {
+    return false;
+  }
+  const choices = Array.isArray(parsed?.choices) ? parsed.choices : [];
+  for (const choice of choices) {
+    if (!choice || typeof choice !== 'object') continue;
+    if (choice.finish_reason !== null && choice.finish_reason !== undefined) return true;
+    const part = choice.delta ?? choice.message;
+    if (!part || typeof part !== 'object') continue;
+    // Role and reasoning-only chunks arrive long before the answer. Buffer
+    // them until real content/tool calls/finish_reason show up so a stream
+    // that dies after reasoning can still fail over to another key silently.
+    for (const key of ['content', 'refusal', 'tool_calls', 'function_call', 'audio']) {
+      if (hasNonEmptyValue(part[key])) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Observes SSE bytes while preserving them unchanged. Used before committing
+ * an upstream streaming response to detect streams that end without producing
+ * any content, reasoning, tool call or finish_reason (usage-only empties).
+ */
+function createSseInspector() {
+  const decoder = new StringDecoder('utf8');
+  let lineTail = '';
+  let meaningful = false;
+
+  function observeLine(line) {
+    if (meaningful || !line.startsWith('data:')) return;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === '[DONE]') return;
+    if (isMeaningfulSsePayload(payload)) meaningful = true;
+  }
+
+  return {
+    push(chunk) {
+      if (meaningful) return true;
+      lineTail += decoder.write(chunk);
+      let index;
+      while ((index = lineTail.indexOf('\n')) >= 0) {
+        observeLine(lineTail.slice(0, index).replace(/\r$/, ''));
+        lineTail = lineTail.slice(index + 1);
+        if (meaningful) return true;
+      }
+      if (lineTail.length > 1024 * 1024) lineTail = lineTail.slice(-2048);
+      return meaningful;
+    },
+    finish() {
+      if (!meaningful) {
+        lineTail += decoder.end();
+        if (lineTail.trim()) observeLine(lineTail.trim().replace(/\r$/, ''));
+      }
+      return meaningful;
+    },
+  };
+}
+
+async function closeStreamIterator(iterator) {
+  if (!iterator?.return) return;
+  try {
+    await iterator.return();
+  } catch {
+    // Upstream body is already closed or aborted.
+  }
+}
+
+/**
+ * Ensures a forwarded SSE response always ends with an OpenAI-compatible
+ * terminal event: a choice with a non-null finish_reason followed by [DONE].
+ * OpenCode's OpenAI Chat provider fails an entire turn with
+ * "OpenAI Chat stream ended without finish_reason" when an upstream closes a
+ * 200 SSE stream without that terminal chunk. Normal streams pass through
+ * unchanged; only the missing terminal event(s) are synthesized.
+ */
+function createSseGuard({ model = null } = {}) {
+  const decoder = new StringDecoder('utf8');
+  let lineTail = '';
+  let sawFinishReason = false;
+  let sawDone = false;
+  let injected = 0;
+  const meta = { id: null, model: model || null, created: null };
+
+  function syntheticFinishLine() {
+    const payload = {
+      id: meta.id || 'chatcmpl-rerouter',
+      object: 'chat.completion.chunk',
+      created: meta.created || Math.floor(Date.now() / 1000),
+      model: meta.model || 'unknown',
+      choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+    };
+    return `data: ${JSON.stringify(payload)}\n\n`;
+  }
+
+  function processLine(line) {
+    const clean = line.endsWith('\r') ? line.slice(0, -1) : line;
+    let out = `${line}\n`;
+    if (!clean.startsWith('data:')) return out;
+    const payload = clean.slice(5).trim();
+    if (!payload) return out;
+    if (payload === '[DONE]') {
+      if (!sawFinishReason) {
+        out = syntheticFinishLine() + out;
+        sawFinishReason = true;
+        injected++;
+      }
+      sawDone = true;
+      return out;
+    }
+    try {
+      const parsed = JSON.parse(payload);
+      if (typeof parsed?.id === 'string') meta.id = parsed.id;
+      if (typeof parsed?.model === 'string') meta.model = parsed.model;
+      if (typeof parsed?.created === 'number') meta.created = parsed.created;
+      const choices = Array.isArray(parsed?.choices) ? parsed.choices : [];
+      if (choices.some((choice) => choice && choice.finish_reason !== undefined && choice.finish_reason !== null)) {
+        sawFinishReason = true;
+      }
+    } catch {
+      // Non-JSON SSE payloads pass through untouched.
+    }
+    return out;
+  }
+
+  function processText(text) {
+    let out = '';
+    lineTail += text;
+    let index;
+    while ((index = lineTail.indexOf('\n')) >= 0) {
+      const line = lineTail.slice(0, index);
+      lineTail = lineTail.slice(index + 1);
+      out += processLine(line);
+    }
+    return out;
+  }
+
+  const guard = new Transform({
+    transform(chunk, encoding, callback) {
+      const out = processText(decoder.write(chunk));
+      if (out) this.push(Buffer.from(out, 'utf8'));
+      callback();
+    },
+    flush(callback) {
+      lineTail += decoder.end();
+      let out = '';
+      if (lineTail.length > 0) {
+        const line = lineTail;
+        lineTail = '';
+        out += processLine(line);
+      }
+      if (!sawFinishReason) {
+        out += syntheticFinishLine();
+        sawFinishReason = true;
+        injected++;
+      }
+      if (!sawDone) {
+        out += 'data: [DONE]\n\n';
+        sawDone = true;
+      }
+      if (out) this.push(Buffer.from(out, 'utf8'));
+      callback();
+    },
+  });
+  guard.summary = () => ({ injected, sawFinishReason, sawDone });
+  return guard;
 }
 
 /**
@@ -338,6 +522,25 @@ export function createProxyServer({
           model: typeof parsed.model === 'string' ? parsed.model : null,
           stream: parsed.stream === true,
         };
+        if (process.env.REROUTER_META_LOG) {
+          try {
+            appendFileSync(process.env.REROUTER_META_LOG, JSON.stringify({
+              at: new Date().toISOString(),
+              model: requestMeta.model,
+              stream: parsed.stream,
+              max_tokens: parsed.max_tokens ?? null,
+              max_completion_tokens: parsed.max_completion_tokens ?? null,
+              stream_options: parsed.stream_options ?? null,
+              temperature: parsed.temperature ?? null,
+              reasoning_effort: parsed.reasoning_effort ?? null,
+              thinking: parsed.thinking ?? null,
+              messageCount: Array.isArray(parsed.messages) ? parsed.messages.length : null,
+              toolCount: Array.isArray(parsed.tools) ? parsed.tools.length : null,
+            }) + '\n');
+          } catch {
+            // Diagnostics only.
+          }
+        }
       }
     } catch {
       // Non-JSON bodies are forwarded as-is; telemetry simply records no model.
@@ -366,8 +569,355 @@ export function createProxyServer({
     res.on('close', onClose);
 
     const queueDeadline = Date.now() + config.maxQueueWaitMs;
+    const hedgeDelayMs = Number.isFinite(config.hedgeDelayMs) ? Math.max(0, config.hedgeDelayMs) : 8_000;
+    const maxConcurrentAttempts = Math.max(
+      1,
+      Number.isFinite(config.maxConcurrentAttempts) ? config.maxConcurrentAttempts : 2,
+    );
     let attempts = 0;
     let lastFailure = null;
+    const attemptedKeyIds = new Set();
+
+    const pickHedgeKey = () => {
+      const now = Date.now();
+      const count = pool.keys.length;
+      for (let offset = 0; offset < count; offset++) {
+        const index = (pool.rr + offset) % count;
+        const candidate = pool.keys[index];
+        if (attemptedKeyIds.has(candidate.id)) continue;
+        if (!pool.isAvailable(candidate, now)) continue;
+        if (candidate.inFlight !== 0) continue;
+        pool.rr = (index + 1) % count;
+        return candidate;
+      }
+      return null;
+    };
+
+    const startAttempt = (key, { hedged = false } = {}) => {
+      attempts++;
+      attemptedKeyIds.add(key.id);
+      if (attempts > 1) stats.retries++;
+      if (hedged) stats.hedgedAttempts++;
+      telemetry.attempt(telemetryId, key.id);
+      pool.acquire(key);
+
+      const attemptStarted = Date.now();
+      const attemptCtrl = new AbortController();
+      let cancelled = false;
+      let released = false;
+      let timer = null;
+      let timedOut = false;
+      const onParentAbort = () => attemptCtrl.abort();
+      abortCtrl.signal.addEventListener('abort', onParentAbort, { once: true });
+
+      const release = () => {
+        if (released) return;
+        released = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        abortCtrl.signal.removeEventListener('abort', onParentAbort);
+        pool.release(key);
+      };
+
+      const isAborted = () => cancelled || abortCtrl.signal.aborted || clientGone;
+
+      const attempt = {
+        key,
+        attemptStarted,
+        lastActivityAt: attemptStarted,
+        settled: false,
+        result: null,
+        cancel() {
+          if (cancelled) return;
+          cancelled = true;
+          attemptCtrl.abort();
+        },
+        release,
+        promise: null,
+      };
+
+      attempt.promise = (async () => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          attemptCtrl.abort();
+        }, config.headersTimeoutMs);
+
+        let upstreamRes;
+        try {
+          upstreamRes = await fetchImpl(`${config.upstreamBaseUrl}/chat/completions`, {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${key.apiKey}`,
+              'content-type': req.headers['content-type'] || 'application/json',
+              accept: req.headers.accept || '*/*',
+            },
+            body,
+            signal: attemptCtrl.signal,
+          });
+        } catch (err) {
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          const latencyMs = Date.now() - attemptStarted;
+          if (isAborted()) {
+            release();
+            return { kind: 'cancelled' };
+          }
+          pool.markNetworkError(key, config.serverErrorCooldownMs, latencyMs);
+          release();
+          stats.upstreamErrors++;
+          return {
+            kind: 'retryable',
+            failure: timedOut ? {
+              kind: 'timeout',
+              status: 504,
+              message: 'Upstream headers timeout',
+              type: 'upstream_timeout',
+              code: 'timeout',
+            } : {
+              kind: 'network',
+              status: 502,
+              message: `Upstream request failed: ${err?.message || err}`,
+              type: 'upstream_error',
+              code: 'network_error',
+            },
+          };
+        }
+
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        const latencyMs = Date.now() - attemptStarted;
+        attempt.lastActivityAt = Date.now();
+
+        if (upstreamRes.status >= 200 && upstreamRes.status < 300) {
+          const contentType = upstreamRes.headers.get('content-type') || '';
+          const isEventStream = contentType.includes('text/event-stream');
+
+          if (isEventStream) {
+            // Buffer role/reasoning/usage-only preamble until real content,
+            // tool calls or finish_reason arrive. A broken preamble can then
+            // fail over to another key before any bytes reach the client.
+            const iterator = upstreamRes.body?.[Symbol.asyncIterator]?.() ?? null;
+            const inspector = createSseInspector();
+            const buffered = [];
+            let bufferedBytes = 0;
+            let usable = false;
+            timer = setTimeout(() => {
+              timedOut = true;
+              attemptCtrl.abort();
+            }, config.headersTimeoutMs);
+
+            try {
+              while (!usable && iterator) {
+                const { value, done } = await iterator.next();
+                if (done) break;
+                const chunk = Buffer.from(value);
+                attempt.lastActivityAt = Date.now();
+                buffered.push(chunk);
+                bufferedBytes += chunk.length;
+                if (inspector.push(chunk)) {
+                  usable = true;
+                } else if (bufferedBytes >= EMPTY_SSE_BUFFER_LIMIT_BYTES) {
+                  // Safety valve: do not buffer an unbounded preamble forever.
+                  usable = true;
+                }
+              }
+              if (!usable) usable = inspector.finish();
+            } catch (err) {
+              if (timer) {
+                clearTimeout(timer);
+                timer = null;
+              }
+              await closeStreamIterator(iterator);
+              if (isAborted()) {
+                release();
+                return { kind: 'cancelled' };
+              }
+              pool.markNetworkError(key, config.serverErrorCooldownMs, Date.now() - attemptStarted);
+              release();
+              stats.upstreamErrors++;
+              return {
+                kind: 'retryable',
+                failure: timedOut ? {
+                  kind: 'timeout',
+                  status: 504,
+                  message: 'Upstream stream timeout',
+                  type: 'upstream_timeout',
+                  code: 'timeout',
+                } : {
+                  kind: 'network',
+                  status: 502,
+                  message: `Upstream stream failed: ${err?.message || err}`,
+                  type: 'upstream_error',
+                  code: 'network_error',
+                },
+              };
+            }
+
+            if (timer) {
+              clearTimeout(timer);
+              timer = null;
+            }
+
+            if (isAborted()) {
+              await closeStreamIterator(iterator);
+              release();
+              return { kind: 'cancelled' };
+            }
+
+            if (!usable) {
+              await closeStreamIterator(iterator);
+              const emptyLatencyMs = Date.now() - attemptStarted;
+              pool.markServerError(key, 502, config.serverErrorCooldownMs, emptyLatencyMs);
+              release();
+              stats.upstreamErrors++;
+              return {
+                kind: 'retryable',
+                failure: {
+                  kind: 'empty_stream',
+                  status: 502,
+                  message: 'Upstream returned an SSE stream without usable content',
+                  type: 'upstream_error',
+                  code: 'empty_stream',
+                },
+              };
+            }
+
+            return {
+              kind: 'committed-sse',
+              key,
+              upstreamRes,
+              iterator,
+              buffered,
+              attemptStarted,
+              release,
+              latencyMs,
+            };
+          }
+
+          return {
+            kind: 'committed-json',
+            key,
+            upstreamRes,
+            attemptStarted,
+            release,
+            latencyMs,
+          };
+        }
+
+        let errorBody = null;
+        try {
+          errorBody = Buffer.from(await upstreamRes.arrayBuffer());
+        } catch {
+          // Ignore body read failures on an already failed upstream response.
+        }
+        if (isAborted()) {
+          release();
+          return { kind: 'cancelled' };
+        }
+        const errorHeaders = pickResponseHeaders(upstreamRes.headers);
+        const status = upstreamRes.status;
+
+        if (status === 429) {
+          const headerRetry = parseRetryAfterMs(upstreamRes.headers.get('retry-after'));
+          const bodyRetry = extractRetryAfterFromBody(errorBody);
+          const rawCooldown = headerRetry ?? bodyRetry ?? config.defaultRateLimitCooldownMs;
+          const cooldownMs = Math.min(Math.max(rawCooldown, 200), config.maxCooldownMs);
+
+          pool.markRateLimited(key, cooldownMs, latencyMs);
+          release();
+          stats.rateLimitedAttempts++;
+          return {
+            kind: 'retryable',
+            failure: {
+              kind: 'rate_limit',
+              status: 429,
+              body: errorBody,
+              headers: errorHeaders,
+              retryAfterMs: cooldownMs,
+              message: 'Rate limit exceeded for all keys',
+              type: 'rate_limit_exceeded',
+              code: 'rate_limit_exceeded',
+            },
+          };
+        }
+
+        if (status === 401 || status === 402 || status === 403) {
+          pool.markQuarantined(
+            key,
+            status,
+            config.quarantineMs,
+            `HTTP ${status}`,
+            latencyMs,
+          );
+          release();
+          return {
+            kind: 'retryable',
+            failure: {
+              kind: 'quarantine',
+              status,
+              body: errorBody,
+              headers: errorHeaders,
+              message: `All keys rejected by upstream (last HTTP ${status})`,
+              type: 'upstream_auth_error',
+              code: `http_${status}`,
+            },
+          };
+        }
+
+        if (status === 408 || status >= 500) {
+          pool.markServerError(key, status, config.serverErrorCooldownMs, latencyMs);
+          release();
+          stats.upstreamErrors++;
+          return {
+            kind: 'retryable',
+            failure: {
+              kind: 'server',
+              status,
+              body: errorBody,
+              headers: errorHeaders,
+              message: `Upstream error HTTP ${status}`,
+              type: 'upstream_error',
+              code: `http_${status}`,
+            },
+          };
+        }
+
+        // Other 4xx responses are client-specific; pass them through without retrying.
+        pool.markClientError(key, status, latencyMs);
+        release();
+        return { kind: 'client_error', status, body: errorBody, headers: errorHeaders };
+      })().catch((err) => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (isAborted()) {
+          release();
+          return { kind: 'cancelled' };
+        }
+        pool.markNetworkError(key, config.serverErrorCooldownMs, Date.now() - attemptStarted);
+        release();
+        stats.upstreamErrors++;
+        return {
+          kind: 'retryable',
+          failure: {
+            kind: 'network',
+            status: 502,
+            message: `Upstream attempt failed: ${err?.message || err}`,
+            type: 'upstream_error',
+            code: 'network_error',
+          },
+        };
+      });
+
+      return attempt;
+    };
 
     try {
       while (true) {
@@ -414,202 +964,220 @@ export function createProxyServer({
           continue;
         }
 
-        attempts++;
-        if (attempts > 1) stats.retries++;
-        telemetry.attempt(telemetryId, key.id);
+        const active = new Set();
+        const events = [];
+        let wake = null;
 
-        pool.acquire(key);
-        const attemptStarted = Date.now();
-        const attemptCtrl = new AbortController();
-        const onParentAbort = () => attemptCtrl.abort();
-        abortCtrl.signal.addEventListener('abort', onParentAbort, { once: true });
-
-        let timedOut = false;
-        let timer = setTimeout(() => {
-          timedOut = true;
-          attemptCtrl.abort();
-        }, config.headersTimeoutMs);
-
-        let released = false;
-        const release = () => {
-          if (released) return;
-          released = true;
-          clearTimeout(timer);
-          abortCtrl.signal.removeEventListener('abort', onParentAbort);
-          pool.release(key);
+        const pushEvent = (event) => {
+          if (wake) {
+            const resolve = wake;
+            wake = null;
+            resolve(event);
+          } else {
+            events.push(event);
+          }
         };
 
-        let upstreamRes;
-        try {
-          upstreamRes = await fetchImpl(`${config.upstreamBaseUrl}/chat/completions`, {
-            method: 'POST',
-            headers: {
-              authorization: `Bearer ${key.apiKey}`,
-              'content-type': req.headers['content-type'] || 'application/json',
-              accept: req.headers.accept || '*/*',
-            },
-            body,
-            signal: attemptCtrl.signal,
+        const waitEvent = (timeoutMs) => new Promise((resolve) => {
+          let done = false;
+          let timeoutId = null;
+          const finish = (event) => {
+            if (done) return;
+            done = true;
+            if (timeoutId) clearTimeout(timeoutId);
+            if (wake === finish) wake = null;
+            resolve(event);
+          };
+          if (events.length > 0) {
+            finish(events.shift());
+            return;
+          }
+          wake = finish;
+          if (Number.isFinite(timeoutMs)) {
+            timeoutId = setTimeout(() => finish({ type: 'hedge-check' }), Math.max(0, timeoutMs));
+          }
+        });
+
+        const launch = (attemptKey, hedged) => {
+          const attempt = startAttempt(attemptKey, { hedged });
+          active.add(attempt);
+          attempt.promise.then((result) => {
+            if (!active.has(attempt)) return;
+            attempt.settled = true;
+            attempt.result = result;
+            pushEvent({ type: 'settled', attempt, result });
           });
-        } catch (err) {
-          clearTimeout(timer);
-          const latencyMs = Date.now() - attemptStarted;
+          return attempt;
+        };
 
-          if (abortCtrl.signal.aborted || clientGone) {
-            release();
-            return;
-          }
-
-          pool.markNetworkError(key, config.serverErrorCooldownMs, latencyMs);
-          release();
-          stats.upstreamErrors++;
-          if (timedOut) {
-            lastFailure = {
-              kind: 'timeout',
-              status: 504,
-              message: 'Upstream headers timeout',
-              type: 'upstream_timeout',
-              code: 'timeout',
-            };
-          } else {
-            lastFailure = {
-              kind: 'network',
-              status: 502,
-              message: `Upstream request failed: ${err?.message || err}`,
-              type: 'upstream_error',
-              code: 'network_error',
-            };
-          }
-          continue;
-        }
-
-        clearTimeout(timer);
-        const latencyMs = Date.now() - attemptStarted;
-
-        if (upstreamRes.status >= 200 && upstreamRes.status < 300) {
-          pool.markSuccess(key, latencyMs);
-          stats.completed++;
-          telemetry.phase(telemetryId, 'streaming');
-
-          const headers = pickResponseHeaders(upstreamRes.headers);
-          if (!headers['content-type']) headers['content-type'] = 'application/json';
-          res.writeHead(upstreamRes.status, headers);
-          res.flushHeaders?.();
-
-          if (!upstreamRes.body) {
-            release();
-            res.end();
-            completedOk = true;
-            return;
-          }
-
-          const contentType = upstreamRes.headers.get('content-type') || '';
-          const isEventStream = contentType.includes('text/event-stream');
-          const tap = createUsageTap(isEventStream);
-          try {
-            await pipeline(Readable.fromWeb(upstreamRes.body), tap, res);
-            completedOk = true;
-          } catch (err) {
-            if (!res.destroyed) res.destroy(err);
-          } finally {
-            const summary = tap.summary();
-            const endedAt = summary.lastChunkAt || Date.now();
-            // Reasoning tokens are generated before the first visible chunk, so
-            // per-request TPS divides all completion tokens by the full upstream
-            // response time (TTFT is reported separately).
-            const generationMs = Math.max(1, endedAt - attemptStarted);
-            if (summary.usage || summary.firstChunkAt) {
-              telemetry.setUsage(telemetryId, {
-                usage: summary.usage,
-                ttftMs: summary.firstChunkAt != null ? Math.max(0, summary.firstChunkAt - attemptStarted) : null,
-                generationMs,
-              });
+        const discardOtherAttempts = async () => {
+          const others = [...active];
+          active.clear();
+          for (const other of others) {
+            if (!other.settled) other.cancel();
+            else if (other.result?.kind === 'committed-sse' || other.result?.kind === 'committed-json') {
+              other.cancel();
             }
-            release();
           }
-          return;
+          const settledResults = await Promise.allSettled(others.map((other) => other.promise));
+          for (let index = 0; index < others.length; index++) {
+            const other = others[index];
+            const otherResult = other.settled ? other.result : settledResults[index]?.value;
+            if (otherResult?.kind === 'committed-sse') {
+              await closeStreamIterator(otherResult.iterator);
+              otherResult.release();
+            } else if (otherResult?.kind === 'committed-json') {
+              otherResult.release();
+            }
+          }
+        };
+
+        launch(key, false);
+
+        while (active.size > 0) {
+          if (clientGone || abortCtrl.signal.aborted) {
+            await discardOtherAttempts();
+            return;
+          }
+
+          let timeoutMs = null;
+          if (
+            events.length === 0 &&
+            hedgeDelayMs > 0 &&
+            maxConcurrentAttempts > 1 &&
+            active.size < maxConcurrentAttempts &&
+            attempts < config.maxAttempts
+          ) {
+            let latestActivity = 0;
+            for (const attempt of active) {
+              latestActivity = Math.max(latestActivity, attempt.lastActivityAt);
+            }
+            const idleForMs = Date.now() - latestActivity;
+            if (idleForMs >= hedgeDelayMs) {
+              const candidate = pickHedgeKey();
+              if (candidate) {
+                launch(candidate, true);
+                continue;
+              }
+              // All keys are busy; re-check shortly or wait for an attempt event.
+              timeoutMs = 1000;
+            } else {
+              timeoutMs = hedgeDelayMs - idleForMs;
+            }
+          }
+
+          const event = await waitEvent(timeoutMs);
+          if (event.type === 'hedge-check') continue;
+
+          const { attempt, result } = event;
+          active.delete(attempt);
+          if (result.kind === 'cancelled') continue;
+
+          if (result.kind === 'retryable') {
+            lastFailure = result.failure;
+            continue;
+          }
+
+          if (result.kind === 'client_error') {
+            await discardOtherAttempts();
+            stats.failed++;
+            sendRawResponse(res, result.status, result.body, result.headers);
+            return;
+          }
+
+          if (result.kind === 'committed-sse' || result.kind === 'committed-json') {
+            await discardOtherAttempts();
+
+            const winner = result;
+            const { key: winnerKey, upstreamRes, attemptStarted, release } = winner;
+            telemetry.setKey(telemetryId, winnerKey.id);
+
+            if (result.kind === 'committed-json') {
+              pool.markSuccess(winnerKey, winner.latencyMs);
+            } else {
+              pool.markSuccess(winnerKey, Date.now() - attemptStarted);
+            }
+            stats.completed++;
+            telemetry.phase(telemetryId, 'streaming');
+
+            const headers = pickResponseHeaders(upstreamRes.headers);
+            if (!headers['content-type']) headers['content-type'] = 'application/json';
+            res.writeHead(upstreamRes.status, headers);
+            res.flushHeaders?.();
+
+            if (result.kind === 'committed-json') {
+              if (!upstreamRes.body) {
+                release();
+                res.end();
+                completedOk = true;
+                return;
+              }
+              const tap = createUsageTap(false);
+              try {
+                await pipeline(Readable.fromWeb(upstreamRes.body), tap, res);
+                completedOk = true;
+              } catch (err) {
+                if (!res.destroyed) res.destroy(err);
+              } finally {
+                const summary = tap.summary();
+                const endedAt = summary.lastChunkAt || Date.now();
+                // Reasoning tokens are generated before the first visible chunk, so
+                // per-request TPS divides all completion tokens by the full upstream
+                // response time (TTFT is reported separately).
+                const generationMs = Math.max(1, endedAt - attemptStarted);
+                if (summary.usage || summary.firstChunkAt) {
+                  telemetry.setUsage(telemetryId, {
+                    usage: summary.usage,
+                    ttftMs: summary.firstChunkAt != null ? Math.max(0, summary.firstChunkAt - attemptStarted) : null,
+                    generationMs,
+                  });
+                }
+                release();
+              }
+              return;
+            }
+
+            const { iterator, buffered } = winner;
+            const tap = createUsageTap(true);
+            const guard = createSseGuard({ model: requestMeta.model });
+            const source = Readable.from((async function* () {
+              try {
+                for (const chunk of buffered) yield chunk;
+                while (true) {
+                  const { value, done } = await iterator.next();
+                  if (done) break;
+                  yield Buffer.from(value);
+                }
+              } finally {
+                await closeStreamIterator(iterator);
+              }
+            })(), { objectMode: false });
+
+            try {
+              await pipeline(source, guard, tap, res);
+              completedOk = true;
+            } catch (err) {
+              if (!res.destroyed) res.destroy(err);
+            } finally {
+              if (guard.summary().injected > 0) stats.repairedStreams++;
+              const summary = tap.summary();
+              const endedAt = summary.lastChunkAt || Date.now();
+              // Reasoning tokens are generated before the first visible chunk, so
+              // per-request TPS divides all completion tokens by the full upstream
+              // response time (TTFT is reported separately).
+              const generationMs = Math.max(1, endedAt - attemptStarted);
+              if (summary.usage || summary.firstChunkAt) {
+                telemetry.setUsage(telemetryId, {
+                  usage: summary.usage,
+                  ttftMs: summary.firstChunkAt != null ? Math.max(0, summary.firstChunkAt - attemptStarted) : null,
+                  generationMs,
+                });
+              }
+              release();
+            }
+            return;
+          }
         }
-
-        let errorBody = null;
-        try {
-          errorBody = Buffer.from(await upstreamRes.arrayBuffer());
-        } catch {
-          // Ignore body read failures on an already failed upstream response.
-        }
-        const errorHeaders = pickResponseHeaders(upstreamRes.headers);
-
-        if (abortCtrl.signal.aborted || clientGone) {
-          release();
-          return;
-        }
-
-        const status = upstreamRes.status;
-
-        if (status === 429) {
-          const headerRetry = parseRetryAfterMs(upstreamRes.headers.get('retry-after'));
-          const bodyRetry = extractRetryAfterFromBody(errorBody);
-          const rawCooldown = headerRetry ?? bodyRetry ?? config.defaultRateLimitCooldownMs;
-          const cooldownMs = Math.min(Math.max(rawCooldown, 200), config.maxCooldownMs);
-
-          pool.markRateLimited(key, cooldownMs, latencyMs);
-          release();
-          stats.rateLimitedAttempts++;
-          lastFailure = {
-            kind: 'rate_limit',
-            status: 429,
-            body: errorBody,
-            headers: errorHeaders,
-            retryAfterMs: cooldownMs,
-            message: 'Rate limit exceeded for all keys',
-            type: 'rate_limit_exceeded',
-            code: 'rate_limit_exceeded',
-          };
-          continue;
-        }
-
-        if (status === 401 || status === 402 || status === 403) {
-          pool.markQuarantined(
-            key,
-            status,
-            config.quarantineMs,
-            `HTTP ${status}`,
-            latencyMs,
-          );
-          release();
-          lastFailure = {
-            kind: 'quarantine',
-            status,
-            body: errorBody,
-            headers: errorHeaders,
-            message: `All keys rejected by upstream (last HTTP ${status})`,
-            type: 'upstream_auth_error',
-            code: `http_${status}`,
-          };
-          continue;
-        }
-
-        if (status === 408 || status >= 500) {
-          pool.markServerError(key, status, config.serverErrorCooldownMs, latencyMs);
-          release();
-          stats.upstreamErrors++;
-          lastFailure = {
-            kind: 'server',
-            status,
-            body: errorBody,
-            headers: errorHeaders,
-            message: `Upstream error HTTP ${status}`,
-            type: 'upstream_error',
-            code: `http_${status}`,
-          };
-          continue;
-        }
-
-        // Other 4xx responses are client-specific; pass them through without retrying.
-        pool.markClientError(key, status, latencyMs);
-        release();
-        stats.failed++;
-        sendRawResponse(res, status, errorBody, errorHeaders);
-        return;
       }
     } finally {
       res.off('close', onClose);

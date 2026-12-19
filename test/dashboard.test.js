@@ -473,7 +473,7 @@ test('proxy attributes subagent requests to real session id and parent session',
   assert.ok(!JSON.stringify(legacyState).includes('subagent secret prompt'));
 });
 
-test('streaming responses tap SSE usage without buffering and report TPS', async (t) => {
+test('streaming responses buffer preamble until usable content, then tap SSE usage and report TPS', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rerouter-sse-usage-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const now = Date.now();
@@ -497,9 +497,11 @@ test('streaming responses tap SSE usage without buffering and report TPS', async
       res.write('data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n');
       setTimeout(() => {
         res.write('data: {"choices":[{"delta":{"content":"hello"}}]}\n\n');
-        res.write('data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":25,"total_tokens":35,"completion_tokens_details":{"reasoning_tokens":7},"prompt_cache_hit_tokens":4}}\n\n');
-        res.end('data: [DONE]\n\n');
-      }, 160);
+        setTimeout(() => {
+          res.write('data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":25,"total_tokens":35,"completion_tokens_details":{"reasoning_tokens":7},"prompt_cache_hit_tokens":4}}\n\n');
+          res.end('data: [DONE]\n\n');
+        }, 220);
+      }, 50);
     });
   });
   const upstreamPort = await listen(upstream);
@@ -539,8 +541,9 @@ test('streaming responses tap SSE usage without buffering and report TPS', async
   const decoder = new TextDecoder();
   const first = await reader.read();
   const firstText = decoder.decode(first.value, { stream: true });
-  // First chunk must arrive before the delayed upstream tail (no buffering).
-  assert.ok(Date.now() - started < 140);
+  // Role/reasoning preamble is buffered until usable content (50 ms), then
+  // streamed through without waiting for the delayed usage tail (220 ms more).
+  assert.ok(Date.now() - started < 200);
   assert.match(firstText, /role/);
   let rest = '';
   while (true) {
@@ -549,6 +552,7 @@ test('streaming responses tap SSE usage without buffering and report TPS', async
     rest += decoder.decode(value, { stream: true });
   }
   assert.match(rest, /\[DONE\]/);
+  assert.match(firstText + rest, /hello/);
 
   const afterState = await (await fetch(`${base}/dashboard/api/state`)).json();
   assert.equal(afterState.requests.recent.length, 1);
@@ -562,7 +566,7 @@ test('streaming responses tap SSE usage without buffering and report TPS', async
     reasoningTokens: 7,
     cachedTokens: 4,
   });
-  assert.ok(finished.generationMs >= 120);
+  assert.ok(finished.generationMs >= 200);
   assert.ok(finished.tps > 0);
   assert.equal(afterState.tps.last, finished.tps);
   assert.ok(!JSON.stringify(afterState).includes('stream test prompt'));

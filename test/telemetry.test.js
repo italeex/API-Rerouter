@@ -43,3 +43,16 @@ test('aggregate TPS reflects parallel use of multiple keys', () => {
   assert.equal(later.aggregate, null);
   assert.equal(later.activeKeys, 0);
 });
+
+test('setKey records the winning key without changing attempt counts', () => {
+  const telemetry = new Telemetry();
+  const id = telemetry.start({ model: 'm', stream: true });
+  telemetry.attempt(id, 'account-1');
+  telemetry.attempt(id, 'account-2');
+  telemetry.setKey(id, 'account-1');
+  const active = telemetry.snapshot({ limit: 0 }).active[0];
+  assert.equal(active.keyId, 'account-1');
+  assert.deepEqual(active.keyIds, ['account-1', 'account-2']);
+  assert.equal(active.attempts, 2);
+  assert.equal(active.retries, 1);
+});

@@ -6,6 +6,8 @@ export const DEFAULT_CONFIG = {
   port: 8787,
   upstreamBaseUrl: 'https://api.tokenrouter.com/v1',
   maxAttempts: 12,
+  hedgeDelayMs: 8_000,
+  maxConcurrentAttempts: 2,
   maxQueueWaitMs: 120_000,
   headersTimeoutMs: 600_000,
   defaultRateLimitCooldownMs: 10_000,
@@ -87,6 +89,8 @@ export async function loadConfig({ cwd = process.cwd(), env = process.env } = {}
   assertNonNegativeInt(config.port, 'port');
   if (config.port > 65535) throw new Error('Invalid config: port must be <= 65535');
   assertNonNegativeInt(config.maxAttempts, 'maxAttempts', { min: 1 });
+  assertNonNegativeInt(config.hedgeDelayMs, 'hedgeDelayMs');
+  assertNonNegativeInt(config.maxConcurrentAttempts, 'maxConcurrentAttempts', { min: 1 });
   assertNonNegativeInt(config.maxQueueWaitMs, 'maxQueueWaitMs');
   assertNonNegativeInt(config.headersTimeoutMs, 'headersTimeoutMs', { min: 1 });
   assertNonNegativeInt(config.defaultRateLimitCooldownMs, 'defaultRateLimitCooldownMs');

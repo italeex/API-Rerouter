@@ -128,6 +128,15 @@ export class Telemetry {
     }
   }
 
+  setKey(id, keyId) {
+    const record = this.active.get(id);
+    if (!record) return;
+    const cleanedKey = clean(keyId, 80);
+    if (!cleanedKey) return;
+    record.keyId = cleanedKey;
+    if (!record.keyIds.includes(cleanedKey)) record.keyIds.push(cleanedKey);
+  }
+
   phase(id, phase) {
     this.update(id, { phase });
   }

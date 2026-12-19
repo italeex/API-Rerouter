@@ -416,3 +416,548 @@ test('aborting a streaming client cancels upstream and releases the key', async 
     await closeServer(upstream.server);
   }
 });
+
+test('proxy retries another key when upstream returns a 200 SSE stream without generation data', async () => {
+  const attempts = [];
+  const emptyStream = [
+    'data: {"id":"empty","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":0,"total_tokens":12}}',
+    '',
+    'data: [DONE]',
+    '',
+    '',
+  ].join('\n');
+
+  const upstream = await startUpstream((req, res) => {
+    attempts.push(req.headers.authorization);
+    if (req.headers.authorization === 'Bearer sk-test-a') {
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'x-request-id': 'empty-1' });
+      res.end(emptyStream);
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'x-request-id': 'good-2' });
+    res.write('data: {"id":"ok","choices":[{"index":0,"delta":{"content":"po"}}]}\n\n');
+    res.end([
+      'data: {"id":"ok","choices":[{"index":0,"delta":{"content":"ng"},"finish_reason":"stop"}]}',
+      '',
+      'data: {"id":"ok","choices":[],"usage":{"prompt_tokens":20,"completion_tokens":2,"total_tokens":22}}',
+      '',
+      'data: [DONE]',
+      '',
+      '',
+    ].join('\n'));
+  });
+  const proxy = await startProxy({ upstreamUrl: upstream.url });
+
+  try {
+    const res = await chatRequest(proxy.baseUrl, { model: 'test/model', stream: true, messages: [] });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-request-id'), 'good-2');
+    const text = await res.text();
+    assert.match(text, /po/);
+    assert.match(text, /ng/);
+    assert.match(text, /"finish_reason":"stop"/);
+    assert.equal(text.includes('"id":"empty"'), false);
+    assert.equal(attempts.length, 2);
+    assert.deepEqual(attempts, ['Bearer sk-test-a', 'Bearer sk-test-b']);
+
+    const stats = await (await fetch(`${proxy.baseUrl}/stats`)).json();
+    assert.equal(stats.requests, 1);
+    assert.equal(stats.completed, 1);
+    assert.equal(stats.failed, 0);
+    assert.equal(stats.retries, 1);
+    assert.equal(stats.upstreamErrors, 1);
+    assert.equal(stats.keyPool.keys[0].serverErrors, 1);
+    assert.equal(stats.keyPool.keys[1].successes, 1);
+    assert.equal(stats.keyPool.totalInFlight, 0);
+    assert.equal(stats.tokens.prompt, 20);
+    assert.equal(stats.tokens.completion, 2);
+  } finally {
+    await closeServer(proxy.server);
+    await closeServer(upstream.server);
+  }
+});
+
+test('proxy retries when SSE choices carry no role, content or finish_reason', async () => {
+  const attempts = [];
+  const emptyChoicesStream = [
+    'data: {"id":"empty-choice","choices":[{"index":0,"delta":{}}]}',
+    '',
+    'data: {"id":"empty-choice","choices":[{"index":0,"delta":{"content":""}}]}',
+    '',
+    'data: [DONE]',
+    '',
+    '',
+  ].join('\n');
+
+  const upstream = await startUpstream((req, res) => {
+    attempts.push(req.headers.authorization);
+    if (req.headers.authorization === 'Bearer sk-test-a') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(emptyChoicesStream);
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end('data: {"id":"ok","choices":[{"index":0,"delta":{"content":"pong"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+  });
+  const proxy = await startProxy({ upstreamUrl: upstream.url });
+
+  try {
+    const res = await chatRequest(proxy.baseUrl, { model: 'test/model', stream: true, messages: [] });
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    assert.match(text, /pong/);
+    assert.equal(text.includes('empty-choice'), false);
+    assert.deepEqual(attempts, ['Bearer sk-test-a', 'Bearer sk-test-b']);
+
+    const stats = await (await fetch(`${proxy.baseUrl}/stats`)).json();
+    assert.equal(stats.completed, 1);
+    assert.equal(stats.retries, 1);
+    assert.equal(stats.upstreamErrors, 1);
+  } finally {
+    await closeServer(proxy.server);
+    await closeServer(upstream.server);
+  }
+});
+
+test('proxy returns 502 when all upstream SSE streams are empty', async () => {
+  let calls = 0;
+  const emptyStream = [
+    'data: {"id":"empty","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":0,"total_tokens":5}}',
+    '',
+    'data: [DONE]',
+    '',
+    '',
+  ].join('\n');
+  const upstream = await startUpstream((req, res) => {
+    calls++;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(emptyStream);
+  });
+  const proxy = await startProxy({ upstreamUrl: upstream.url, configOverrides: { maxAttempts: 2 } });
+
+  try {
+    const res = await chatRequest(proxy.baseUrl, { model: 'test/model', stream: true, messages: [] });
+    assert.equal(res.status, 502);
+    const body = await res.json();
+    assert.equal(body.error.type, 'upstream_error');
+    assert.equal(body.error.code, 'empty_stream');
+    assert.equal(calls, 2);
+
+    const stats = await (await fetch(`${proxy.baseUrl}/stats`)).json();
+    assert.equal(stats.completed, 0);
+    assert.equal(stats.failed, 1);
+    assert.equal(stats.retries, 1);
+    assert.equal(stats.upstreamErrors, 2);
+    assert.equal(stats.keyPool.totalInFlight, 0);
+    assert.equal(stats.keyPool.keys[0].serverErrors, 1);
+    assert.equal(stats.keyPool.keys[1].serverErrors, 1);
+  } finally {
+    await closeServer(proxy.server);
+    await closeServer(upstream.server);
+  }
+});
+
+test('aborting a client during empty SSE preamble cancels upstream and releases the key', async () => {
+  let upstreamClosed = false;
+  let upstreamStartedResolve;
+  let upstreamClosedResolve;
+  const upstreamStarted = new Promise((resolve) => {
+    upstreamStartedResolve = resolve;
+  });
+  const upstreamClosedPromise = new Promise((resolve, reject) => {
+    upstreamClosedResolve = resolve;
+    setTimeout(() => reject(new Error('upstream was not cancelled')), 2000);
+  });
+
+  const upstream = await startUpstream((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":0,"total_tokens":8}}\n\n');
+    res.on('close', () => {
+      upstreamClosed = true;
+      upstreamClosedResolve();
+    });
+    upstreamStartedResolve();
+  });
+  const proxy = await startProxy({ upstreamUrl: upstream.url });
+
+  try {
+    const ctrl = new AbortController();
+    const pending = fetch(`${proxy.baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'test/model', stream: true, messages: [] }),
+      signal: ctrl.signal,
+    }).then(async (res) => {
+      await res.text();
+      return res;
+    }).catch((err) => err);
+
+    await upstreamStarted;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    ctrl.abort();
+    await pending;
+    await upstreamClosedPromise;
+    assert.equal(upstreamClosed, true);
+
+    for (let i = 0; i < 20; i++) {
+      const stats = await (await fetch(`${proxy.baseUrl}/stats`)).json();
+      if (stats.keyPool.totalInFlight === 0 && stats.active === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    const stats = await (await fetch(`${proxy.baseUrl}/stats`)).json();
+    assert.equal(stats.keyPool.totalInFlight, 0);
+    assert.equal(stats.active, 0);
+    assert.equal(stats.completed, 0);
+    assert.equal(stats.aborted, 1);
+    assert.equal(stats.retries, 0);
+  } finally {
+    await closeServer(proxy.server);
+    await closeServer(upstream.server);
+  }
+});
+
+test('proxy retries another key when a role-only SSE stream ends without usable content', async () => {
+  const attempts = [];
+  const roleOnlyStream = [
+    'data: {"id":"role-only","model":"test/model","choices":[{"index":0,"delta":{"role":"assistant"}}]}',
+    '',
+    'data: {"id":"role-only","model":"test/model","choices":[],"usage":{"prompt_tokens":9,"completion_tokens":0,"total_tokens":9}}',
+    '',
+    'data: [DONE]',
+    '',
+    '',
+  ].join('\n');
+
+  const upstream = await startUpstream((req, res) => {
+    attempts.push(req.headers.authorization);
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'x-request-id': 'role-1' });
+    if (req.headers.authorization === 'Bearer sk-test-a') {
+      res.end(roleOnlyStream);
+      return;
+    }
+    res.end('data: {"id":"good","choices":[{"index":0,"delta":{"content":"pong"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+  });
+  const proxy = await startProxy({ upstreamUrl: upstream.url });
+
+  try {
+    const res = await chatRequest(proxy.baseUrl, { model: 'test/model', stream: true, messages: [] });
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    assert.match(text, /pong/);
+    assert.equal(text.includes('role-only'), false);
+    assert.deepEqual(attempts, ['Bearer sk-test-a', 'Bearer sk-test-b']);
+
+    const stats = await (await fetch(`${proxy.baseUrl}/stats`)).json();
+    assert.equal(stats.completed, 1);
+    assert.equal(stats.retries, 1);
+    assert.equal(stats.upstreamErrors, 1);
+    assert.equal(stats.repairedStreams, 0);
+    assert.equal(stats.keyPool.keys[0].serverErrors, 1);
+    assert.equal(stats.keyPool.keys[1].successes, 1);
+    assert.equal(stats.keyPool.totalInFlight, 0);
+  } finally {
+    await closeServer(proxy.server);
+    await closeServer(upstream.server);
+  }
+});
+
+test('proxy retries another key after a reasoning-only SSE stream dies before answer', async () => {
+  const attempts = [];
+  const reasoningOnlyStream = [
+    'data: {"id":"reasoning-only","choices":[{"index":0,"delta":{"role":"assistant"}}]}',
+    '',
+    'data: {"id":"reasoning-only","choices":[{"index":0,"delta":{"reasoning_content":"thinking..."}}]}',
+    '',
+    'data: [DONE]',
+    '',
+    '',
+  ].join('\n');
+
+  const upstream = await startUpstream((req, res) => {
+    attempts.push(req.headers.authorization);
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (req.headers.authorization === 'Bearer sk-test-a') {
+      res.end(reasoningOnlyStream);
+      return;
+    }
+    res.end('data: {"id":"good","choices":[{"index":0,"delta":{"content":"answer"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+  });
+  const proxy = await startProxy({ upstreamUrl: upstream.url });
+
+  try {
+    const res = await chatRequest(proxy.baseUrl, { model: 'test/model', stream: true, messages: [] });
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    assert.match(text, /answer/);
+    assert.equal(text.includes('reasoning-only'), false);
+    assert.deepEqual(attempts, ['Bearer sk-test-a', 'Bearer sk-test-b']);
+
+    const stats = await (await fetch(`${proxy.baseUrl}/stats`)).json();
+    assert.equal(stats.completed, 1);
+    assert.equal(stats.retries, 1);
+    assert.equal(stats.upstreamErrors, 1);
+    assert.equal(stats.repairedStreams, 0);
+    assert.equal(stats.keyPool.totalInFlight, 0);
+  } finally {
+    await closeServer(proxy.server);
+    await closeServer(upstream.server);
+  }
+});
+
+test('proxy injects finish_reason and [DONE] when upstream SSE ends without them', async () => {
+  const upstream = await startUpstream((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"id":"partial","model":"test/model","created":123,"choices":[{"index":0,"delta":{"content":"hel"}}]}\n\n');
+    res.end('data: {"id":"partial","model":"test/model","created":123,"choices":[{"index":0,"delta":{"content":"lo"}}]}\n\n');
+  });
+  const proxy = await startProxy({ upstreamUrl: upstream.url });
+
+  try {
+    const res = await chatRequest(proxy.baseUrl, { model: 'test/model', stream: true, messages: [] });
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    assert.match(text, /hel/);
+    assert.match(text, /lo/);
+    assert.match(text, /"finish_reason":"stop"/);
+    assert.match(text, /\ndata: \[DONE\]/);
+    assert.ok(text.indexOf('"finish_reason":"stop"') < text.indexOf('data: [DONE]'));
+    assert.match(text, /"model":"test\/model"/);
+    assert.match(text, /"id":"partial"/);
+
+    const stats = await (await fetch(`${proxy.baseUrl}/stats`)).json();
+    assert.equal(stats.completed, 1);
+    assert.equal(stats.repairedStreams, 1);
+    assert.equal(stats.keyPool.totalInFlight, 0);
+  } finally {
+    await closeServer(proxy.server);
+    await closeServer(upstream.server);
+  }
+});
+
+test('proxy inserts finish_reason before an upstream [DONE] that lacks it', async () => {
+  const upstream = await startUpstream((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"id":"nodone","choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n');
+    res.end('data: [DONE]\n\n');
+  });
+  const proxy = await startProxy({ upstreamUrl: upstream.url });
+
+  try {
+    const res = await chatRequest(proxy.baseUrl, { model: 'test/model', stream: true, messages: [] });
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    assert.match(text, /"content":"hi"/);
+    assert.match(text, /"finish_reason":"stop"/);
+    assert.match(text, /data: \[DONE\]/);
+    assert.equal(text.match(/"finish_reason"/g)?.length, 1);
+    assert.equal(text.match(/data: \[DONE\]/g)?.length, 1);
+
+    const stats = await (await fetch(`${proxy.baseUrl}/stats`)).json();
+    assert.equal(stats.completed, 1);
+    assert.equal(stats.repairedStreams, 1);
+  } finally {
+    await closeServer(proxy.server);
+    await closeServer(upstream.server);
+  }
+});
+
+test('proxy leaves a complete SSE stream with finish_reason unchanged and does not count a repair', async () => {
+  const complete = [
+    'data: {"id":"full","choices":[{"index":0,"delta":{"content":"ok"}}]}',
+    '',
+    'data: {"id":"full","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}',
+    '',
+    'data: [DONE]',
+    '',
+    '',
+  ].join('\n');
+  const upstream = await startUpstream((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(complete);
+  });
+  const proxy = await startProxy({ upstreamUrl: upstream.url });
+
+  try {
+    const res = await chatRequest(proxy.baseUrl, { model: 'test/model', stream: true, messages: [] });
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    assert.equal(text, complete);
+    assert.equal(text.match(/"finish_reason"/g)?.length, 1);
+
+    const stats = await (await fetch(`${proxy.baseUrl}/stats`)).json();
+    assert.equal(stats.completed, 1);
+    assert.equal(stats.repairedStreams, 0);
+  } finally {
+    await closeServer(proxy.server);
+    await closeServer(upstream.server);
+  }
+});
+
+test('proxy hedges a silent upstream attempt onto an idle key and cancels the loser', async () => {
+  const attempts = [];
+  let loserClosed = false;
+  const upstream = await startUpstream((req, res) => {
+    attempts.push(req.headers.authorization);
+    if (req.headers.authorization === 'Bearer sk-test-a') {
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'x-request-id': 'slow-1' });
+      res.on('close', () => { loserClosed = true; });
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'x-request-id': 'hedge-win' });
+    res.end('data: {"choices":[{"index":0,"delta":{"content":"pong"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+  });
+  const proxy = await startProxy({
+    upstreamUrl: upstream.url,
+    configOverrides: { hedgeDelayMs: 80, maxConcurrentAttempts: 2, headersTimeoutMs: 2000 },
+  });
+
+  try {
+    const started = Date.now();
+    const res = await chatRequest(proxy.baseUrl, { model: 'test/model', stream: true, messages: [] });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-request-id'), 'hedge-win');
+    const text = await res.text();
+    assert.match(text, /pong/);
+    assert.ok(Date.now() - started < 1500);
+    assert.deepEqual(attempts, ['Bearer sk-test-a', 'Bearer sk-test-b']);
+
+    for (let i = 0; i < 20 && !loserClosed; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(loserClosed, true);
+
+    const stats = await (await fetch(`${proxy.baseUrl}/stats`)).json();
+    assert.equal(stats.completed, 1);
+    assert.equal(stats.failed, 0);
+    assert.equal(stats.aborted, 0);
+    assert.equal(stats.retries, 1);
+    assert.equal(stats.hedgedAttempts, 1);
+    assert.equal(stats.upstreamErrors, 0);
+    assert.equal(stats.keyPool.keys[0].successes, 0);
+    assert.equal(stats.keyPool.keys[0].serverErrors, 0);
+    assert.equal(stats.keyPool.keys[0].networkErrors, 0);
+    assert.equal(stats.keyPool.keys[1].successes, 1);
+    assert.equal(stats.keyPool.totalInFlight, 0);
+  } finally {
+    await closeServer(proxy.server);
+    await closeServer(upstream.server);
+  }
+});
+
+test('proxy does not hedge while upstream is actively streaming reasoning', async () => {
+  const attempts = [];
+  let timer = null;
+  const upstream = await startUpstream((req, res) => {
+    attempts.push(req.headers.authorization);
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\n');
+    let count = 0;
+    timer = setInterval(() => {
+      count++;
+      res.write(`data: {"choices":[{"index":0,"delta":{"reasoning_content":"step ${count} "}}]}\n\n`);
+      if (count >= 6) {
+        clearInterval(timer);
+        timer = null;
+        res.write('data: {"choices":[{"index":0,"delta":{"content":"pong"},"finish_reason":"stop"}]}\n\n');
+        res.end('data: [DONE]\n\n');
+      }
+    }, 30);
+  });
+  const proxy = await startProxy({
+    upstreamUrl: upstream.url,
+    configOverrides: { hedgeDelayMs: 120, maxConcurrentAttempts: 2, headersTimeoutMs: 2000 },
+  });
+
+  try {
+    const res = await chatRequest(proxy.baseUrl, { model: 'test/model', stream: true, messages: [] });
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    assert.match(text, /step 6/);
+    assert.match(text, /pong/);
+    assert.deepEqual(attempts, ['Bearer sk-test-a']);
+
+    const stats = await (await fetch(`${proxy.baseUrl}/stats`)).json();
+    assert.equal(stats.completed, 1);
+    assert.equal(stats.hedgedAttempts, 0);
+    assert.equal(stats.keyPool.keys[1].attempts, 0);
+    assert.equal(stats.keyPool.totalInFlight, 0);
+  } finally {
+    if (timer) clearInterval(timer);
+    await closeServer(proxy.server);
+    await closeServer(upstream.server);
+  }
+});
+
+test('proxy keeps the primary attempt when it answers before its hedge', async () => {
+  const attempts = [];
+  const upstream = await startUpstream((req, res) => {
+    attempts.push(req.headers.authorization);
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (req.headers.authorization === 'Bearer sk-test-a') {
+      setTimeout(() => {
+        res.write('data: {"choices":[{"index":0,"delta":{"content":"primary"},"finish_reason":"stop"}]}\n\n');
+        res.end('data: [DONE]\n\n');
+      }, 140);
+    }
+  });
+  const proxy = await startProxy({
+    upstreamUrl: upstream.url,
+    configOverrides: { hedgeDelayMs: 50, maxConcurrentAttempts: 2, headersTimeoutMs: 2000 },
+  });
+
+  try {
+    const res = await chatRequest(proxy.baseUrl, { model: 'test/model', stream: true, messages: [] });
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    assert.match(text, /primary/);
+    assert.deepEqual(attempts, ['Bearer sk-test-a', 'Bearer sk-test-b']);
+
+    const stats = await (await fetch(`${proxy.baseUrl}/stats`)).json();
+    assert.equal(stats.completed, 1);
+    assert.equal(stats.hedgedAttempts, 1);
+    assert.equal(stats.keyPool.keys[0].successes, 1);
+    assert.equal(stats.keyPool.keys[1].successes, 0);
+    assert.equal(stats.keyPool.totalInFlight, 0);
+  } finally {
+    await closeServer(proxy.server);
+    await closeServer(upstream.server);
+  }
+});
+
+test('proxy does not hedge when no idle key is available', async () => {
+  const attempts = [];
+  let responder = null;
+  const upstream = await startUpstream((req, res) => {
+    attempts.push(req.headers.authorization);
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    responder = () => {
+      res.write('data: {"choices":[{"index":0,"delta":{"content":"pong"},"finish_reason":"stop"}]}\n\n');
+      res.end('data: [DONE]\n\n');
+    };
+  });
+  const proxy = await startProxy({
+    upstreamUrl: upstream.url,
+    configOverrides: { hedgeDelayMs: 40, maxConcurrentAttempts: 2, headersTimeoutMs: 2000 },
+  });
+
+  try {
+    proxy.pool.acquire(proxy.pool.keys[1]);
+    const pending = chatRequest(proxy.baseUrl, { model: 'test/model', stream: true, messages: [] });
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    assert.deepEqual(attempts, ['Bearer sk-test-a']);
+    responder();
+    const res = await pending;
+    assert.equal(res.status, 200);
+    assert.match(await res.text(), /pong/);
+    assert.deepEqual(attempts, ['Bearer sk-test-a']);
+
+    const stats = await (await fetch(`${proxy.baseUrl}/stats`)).json();
+    assert.equal(stats.hedgedAttempts, 0);
+    assert.equal(stats.keyPool.keys[1].successes, 0);
+    assert.equal(stats.keyPool.totalInFlight, 1);
+  } finally {
+    proxy.pool.release(proxy.pool.keys[1]);
+    await closeServer(proxy.server);
+    await closeServer(upstream.server);
+  }
+});
