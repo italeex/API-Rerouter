@@ -9,3 +9,8 @@ keys.*.json
 .tmp/
 .opencode/
 *.log
+
+# Persistent request history (SQLite/WAL)
+data/
+*.sqlite
+*.sqlite-*

@@ -1,0 +1,22 @@
+{
+  "host": "127.0.0.1",
+  "port": 8787,
+  "upstreamBaseUrl": "https://api.tokenrouter.com/v1",
+  "maxAttempts": 12,
+  "hedgeDelayMs": 8000,
+  "maxConcurrentAttempts": 2,
+  "maxConcurrentHedges": 2,
+  "maxHedgesPerMinute": 30,
+  "sseKeepaliveMs": 15000,
+  "maxQueueWaitMs": 120000,
+  "headersTimeoutMs": 600000,
+  "defaultRateLimitCooldownMs": 10000,
+  "maxCooldownMs": 300000,
+  "serverErrorCooldownMs": 1000,
+  "quarantineMs": 3600000,
+  "maxBodyBytes": 52428800,
+  "historyEnabled": true,
+  "historyDbPath": "data/history.sqlite",
+  "historyRetentionDays": 30,
+  "shutdownTimeoutMs": 15000
+}

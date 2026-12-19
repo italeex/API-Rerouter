@@ -509,14 +509,34 @@ export function createDashboard({
   pool,
   telemetry,
   stats,
+  history = null,
   opencodeConfigPath = process.env.OPENCODE_CONFIG_FILE || defaultOpenCodeConfigPath(),
   opencodeDbPath = process.env.OPENCODE_DB_FILE || defaultOpenCodeDbPath(),
   refreshMs = 1500,
+  historyRefreshMs = 5000,
+  historyWindowMs = 24 * 60 * 60 * 1000,
   sessionLimit = 300,
 } = {}) {
   if (!pool) throw new Error('createDashboard requires pool');
   if (!telemetry) throw new Error('createDashboard requires telemetry');
   if (!stats) throw new Error('createDashboard requires stats');
+  let cachedHistory = { data: null, loadedAt: 0 };
+
+  function readHistorySummary(now) {
+    if (!history) return null;
+    if (cachedHistory.data && now - cachedHistory.loadedAt < historyRefreshMs) {
+      return cachedHistory.data;
+    }
+    try {
+      cachedHistory = {
+        data: history.summary({ windowMs: historyWindowMs }),
+        loadedAt: now,
+      };
+    } catch {
+      // Keep the last good summary if SQLite is temporarily unavailable.
+    }
+    return cachedHistory.data;
+  }
 
   let cachedConfig = {
     sig: null,
@@ -675,6 +695,8 @@ export function createDashboard({
       defaultProviderId: configSnapshot.defaultProviderId || null,
       defaultModel: configSnapshot.defaultModel || null,
       tps: telemetrySnapshot.tps,
+      ttft: telemetrySnapshot.ttft,
+      history: readHistorySummary(now),
       totals,
       providers,
       sessions,

@@ -133,9 +133,12 @@ export function createPanel({ container, state, onSelectSession, onSelectProvide
       ));
     }
     if (typeof request.tps === 'number') {
+      const tpsTitle = typeof request.streamTps === 'number'
+        ? `Полный ответ: ${request.tps.toFixed(1)} t/s · поток: ${request.streamTps.toFixed(1)} t/s`
+        : 'Скорость генерации: выходные токены / время генерации';
       meta.push(el(
         'span',
-        { class: 'req-tps', title: 'Скорость генерации: выходные токены / время генерации' },
+        { class: 'req-tps', title: tpsTitle },
         `${request.tps.toFixed(1)} t/s`,
       ));
     }
@@ -249,6 +252,9 @@ export function createPanel({ container, state, onSelectSession, onSelectProvide
     const status = keyStatusInfo(key);
     const color = poolKeyColor(key.id, allKeys);
     const classes = `key-card ${keyKindClass(status.kind)}`;
+    const ttftText = keyTps && keyTps.ttftP50Ms != null
+      ? `${formatDuration(keyTps.ttftP50Ms)} / ${formatDuration(keyTps.ttftP95Ms)}`
+      : '—';
     return el(
       'div',
       { class: classes, style: { '--key-color': color } },
@@ -267,13 +273,20 @@ export function createPanel({ container, state, onSelectSession, onSelectProvide
         keyStat('429', formatInt(key.rateLimits)),
         keyStat('в полёте', formatInt(key.inFlight)),
         keyStat('t/s за 60 с', keyTps ? keyTps.tps.toFixed(1) : '—'),
+        keyStat('стрим t/s', keyTps && keyTps.streamTps != null ? keyTps.streamTps.toFixed(1) : '—'),
+        keyStat('TTFT p50 / p95', ttftText),
       ),
       el(
         'div',
         { class: 'key-meta' },
-        keyTps && keyTps.requests > 0
-          ? `${status.detail} · ${formatInt(keyTps.tokens)} вых. ток. за 60 с`
-          : status.detail,
+        [
+          status.detail,
+          keyTps && keyTps.requests > 0
+            ? `${formatInt(keyTps.tokens)} вых. ток. за 60 с`
+            : null,
+          key.ewmaLatencyMs != null ? `средняя задержка ${formatDuration(key.ewmaLatencyMs)}` : null,
+          key.ewmaTtftMs != null ? `TTFT EWMA ${formatDuration(key.ewmaTtftMs)}` : null,
+        ].filter(Boolean).join(' · '),
       ),
     );
   }
@@ -435,8 +448,11 @@ export function createPanel({ container, state, onSelectSession, onSelectProvide
     if (isRerouter) {
       const stats = dataObj.proxy?.stats || {};
       const tps = dataObj.tps || {};
+      const ttft = tps.ttft || dataObj.ttft || {};
+      const history = dataObj.history || null;
       const avgTps = typeof tps.avg === 'number' ? tps.avg : null;
       const aggregateTps = typeof tps.aggregate === 'number' ? tps.aggregate : null;
+      const streamAvg = typeof tps.streamAvg === 'number' ? tps.streamAvg : null;
       const concurrency = typeof tps.concurrency === 'number' ? tps.concurrency : null;
       const keys = dataObj.proxy?.pool?.keys || [];
       const activeKeys = tps.activeKeys || 0;
@@ -447,21 +463,69 @@ export function createPanel({ container, state, onSelectSession, onSelectProvide
         { class: 'stat-grid' },
         statBox('ЗАПРОСОВ', formatInt(stats.requests || 0), `за ${formatDuration(stats.uptimeMs || 0)}`),
         statBox('ЗАВЕРШЕНО', formatInt(stats.completed || 0), `ошибок: ${formatInt(stats.failed || 0)}`),
-        statBox('ПОВТОРЫ', formatInt(stats.retries || 0), `429: ${formatInt(stats.rateLimitedAttempts || 0)}`),
+        statBox(
+          'ПОВТОРЫ / HEDGE',
+          `${formatInt(stats.retries || 0)} / ${formatInt(stats.hedgedAttempts || 0)}`,
+          `hedge wins: ${formatInt(stats.hedgeWins || 0)} · loses: ${formatInt(stats.hedgeLosses || 0)} · подавлено: ${formatInt(stats.hedgeSuppressed || 0)}`,
+        ),
         statBox('ОЧЕРЕДЬ', formatInt(stats.queueWaits || 0), `отменено: ${formatInt(stats.aborted || 0)}`),
         statBox(
           'СУММАРНЫЙ TPS',
           aggregateTps != null ? `${aggregateTps.toFixed(1)} t/s` : '—',
           aggregateTps != null
-            ? `поток ${avgTps != null ? avgTps.toFixed(1) : '—'} t/s · ×${concurrency != null ? concurrency.toFixed(1) : '—'} · ключей ${activeKeys}/${keys.length}`
+            ? `поток ${avgTps != null ? avgTps.toFixed(1) : '—'} t/s · стрим ${streamAvg != null ? streamAvg.toFixed(1) : '—'} t/s · ×${concurrency != null ? concurrency.toFixed(1) : '—'} · ключей ${activeKeys}/${keys.length}`
             : 'ждём usage от модели',
+        ),
+        statBox(
+          'TTFT p50 / p95',
+          ttft.p50Ms != null ? `${formatDuration(ttft.p50Ms)} / ${formatDuration(ttft.p95Ms)}` : '—',
+          `${formatInt(ttft.count || 0)} замеров за 60 с`,
         ),
         statBox(
           'ТОКЕНЫ',
           formatTokens(stats.tokens?.total || 0),
           `вход ${formatTokens(stats.tokens?.prompt || 0)} · выход ${formatTokens(stats.tokens?.completion || 0)}`,
         ),
+        statBox(
+          'HEDGE БЮДЖЕТ',
+          `${formatInt(stats.hedgeBudget?.active || 0)} / ${formatInt(stats.hedgeBudget?.maxConcurrentHedges || 0)}`,
+          `за минуту ${formatInt(stats.hedgeBudget?.launchesLastMinute || 0)} / ${formatInt(stats.hedgeBudget?.maxHedgesPerMinute || 0)} · подавлено concurrently ${formatInt(stats.hedgeSuppressedConcurrent || 0)}, rate ${formatInt(stats.hedgeSuppressedRate || 0)}`,
+        ),
       ));
+
+      const historySection = history ? [
+        sectionLabel('История за 24 ч', formatInt(history.requests?.total || 0)),
+        el(
+          'div',
+          { class: 'stat-grid' },
+          statBox(
+            'УСПЕШНО',
+            history.requests?.successRate != null ? `${history.requests.successRate.toFixed(1)}%` : '—',
+            `${formatInt(history.requests?.completed || 0)} ок · ${formatInt(history.requests?.failed || 0)} ош. · ${formatInt(history.requests?.aborted || 0)} отменено`,
+          ),
+          statBox(
+            'ПОПЫТКИ / HEDGE',
+            `${formatInt(history.attempts?.total || 0)} / ${formatInt(history.hedges?.launches || 0)}`,
+            `wins ${formatInt(history.hedges?.wins || 0)} · rate ${history.hedges?.winRate != null ? `${history.hedges.winRate.toFixed(1)}%` : '—'} · подавлено conc ${formatInt(history.hedges?.suppressedConcurrent || 0)}, rate ${formatInt(history.hedges?.suppressedRate || 0)}`,
+          ),
+          statBox(
+            'TTFT p50 / p95',
+            history.ttft?.p50Ms != null ? `${formatDuration(history.ttft.p50Ms)} / ${formatDuration(history.ttft.p95Ms)}` : '—',
+            `${formatInt(history.ttft?.count || 0)} замеров · avg ${history.ttft?.avgMs != null ? formatDuration(history.ttft.avgMs) : '—'}`,
+          ),
+          statBox(
+            'СКОРОСТЬ',
+            history.tps?.streamAvg != null ? `${history.tps.streamAvg.toFixed(1)} t/s` : '—',
+            `полный ответ ${history.tps?.avg != null ? `${history.tps.avg.toFixed(1)} t/s` : '—'} · токенов ${formatTokens(history.tps?.completionTokens || 0)}`,
+          ),
+        ),
+        el(
+          'div',
+          { class: 'note-box' },
+          `Ошибки: ${history.failures?.total ? Object.entries(history.failures.byKind || {}).map(([kind, count]) => `${kind}: ${count}`).join(', ') : 'нет'} · Retry kinds: ${Object.keys(history.retries?.byKind || {}).length ? Object.entries(history.retries.byKind).map(([kind, count]) => `${kind}: ${count}`).join(', ') : 'нет'}`,
+        ),
+      ] : [];
+      if (historySection.length) out.push(...historySection);
 
       out.push(sectionLabel('Ключи пула', keys.length));
       if (keys.length) {

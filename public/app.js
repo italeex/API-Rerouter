@@ -161,12 +161,17 @@ function updateMetrics() {
   const active = data.requests?.active || [];
   const activeSessions = new Set(active.map((request) => request.sessionId).filter(Boolean)).size;
   const tps = data.tps || {};
+  const ttft = tps.ttft || data.ttft || {};
   const avgTps = typeof tps.avg === 'number' ? tps.avg : null;
   const aggregateTps = typeof tps.aggregate === 'number' ? tps.aggregate : null;
+  const streamTps = typeof tps.streamAvg === 'number' ? tps.streamAvg : null;
   const concurrency = typeof tps.concurrency === 'number' ? tps.concurrency : null;
   const activeKeys = tps.activeKeys || 0;
+  const ttftText = ttft.p50Ms != null
+    ? `TTFT ${formatDuration(ttft.p50Ms)}/${formatDuration(ttft.p95Ms)}`
+    : null;
   const tpsSub = aggregateTps != null
-    ? `поток ${avgTps != null ? avgTps.toFixed(1) : '—'} t/s · ×${concurrency != null ? concurrency.toFixed(1) : '—'} · ${activeKeys} кл.`
+    ? `поток ${avgTps != null ? avgTps.toFixed(1) : '—'} t/s${streamTps != null ? ` · стрим ${streamTps.toFixed(1)}` : ''} · ×${concurrency != null ? concurrency.toFixed(1) : '—'} · ${activeKeys} кл.${ttftText ? ` · ${ttftText}` : ''}`
     : 'ждём usage от модели';
   const tokens = visible.reduce(
     (acc, session) => {

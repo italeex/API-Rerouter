@@ -24,10 +24,20 @@ function createKey(entry) {
       quarantines: 0,
       lastStatus: null,
       lastLatencyMs: null,
+      ewmaLatencyMs: null,
+      latencySamples: 0,
+      ewmaTtftMs: null,
+      ttftSamples: 0,
       lastAttemptAt: 0,
       lastUsedAt: 0,
     },
   };
+}
+
+function updateEwma(current, sample, alpha = 0.3) {
+  if (typeof sample !== 'number' || !Number.isFinite(sample) || sample < 0) return current;
+  if (typeof current !== 'number' || !Number.isFinite(current)) return Math.round(sample);
+  return Math.round(current * (1 - alpha) + sample * alpha);
 }
 
 export class KeyPool {
@@ -89,14 +99,39 @@ export class KeyPool {
     );
   }
 
+  latencyFallback() {
+    let sum = 0;
+    let count = 0;
+    for (const key of this.keys) {
+      if (typeof key.stats.ewmaLatencyMs === 'number' && Number.isFinite(key.stats.ewmaLatencyMs)) {
+        sum += key.stats.ewmaLatencyMs;
+        count++;
+      }
+    }
+    return count > 0 ? sum / count : null;
+  }
+
+  isBetterCandidate(candidate, best, fallback) {
+    if (!best) return true;
+    if (candidate.inFlight !== best.inFlight) return candidate.inFlight < best.inFlight;
+    const candidateScore = candidate.stats.ewmaLatencyMs ?? fallback;
+    const bestScore = best.stats.ewmaLatencyMs ?? fallback;
+    if (candidateScore != null && bestScore != null && candidateScore !== bestScore) {
+      return candidateScore < bestScore;
+    }
+    return false;
+  }
+
   /**
-   * Pick the available key with the fewest active requests, breaking ties
-   * round-robin. Does not increment inFlight; call acquire() after picking.
+   * Pick the available key with the fewest active requests, breaking ties by
+   * the lower EWMA latency and then round-robin. Does not increment inFlight;
+   * call acquire() after picking.
    */
   pick(now = Date.now()) {
     const count = this.keys.length;
     if (count === 0) return null;
 
+    const fallback = this.latencyFallback();
     let best = null;
     let bestIndex = -1;
 
@@ -105,10 +140,39 @@ export class KeyPool {
       const key = this.keys[index];
       if (!this.isAvailable(key, now)) continue;
 
-      if (!best || key.inFlight < best.inFlight) {
+      if (this.isBetterCandidate(key, best, fallback)) {
         best = key;
         bestIndex = index;
-        if (key.inFlight === 0) break;
+        if (key.inFlight === 0 && (key.stats.ewmaLatencyMs ?? fallback) == null) break;
+      }
+    }
+
+    if (best) this.rr = (bestIndex + 1) % count;
+    return best;
+  }
+
+  /**
+   * Pick an idle (inFlight === 0), available key that is not in excludedIds.
+   * Used for hedging: never takes a busy key and never reuses an already
+   * attempted key. Latency-aware tie-breaking matches pick().
+   */
+  pickIdle(excludedIds = [], now = Date.now()) {
+    const count = this.keys.length;
+    if (count === 0) return null;
+    const excluded = excludedIds instanceof Set ? excludedIds : new Set(excludedIds || []);
+    const fallback = this.latencyFallback();
+    let best = null;
+    let bestIndex = -1;
+
+    for (let offset = 0; offset < count; offset++) {
+      const index = (this.rr + offset) % count;
+      const key = this.keys[index];
+      if (excluded.has(key.id)) continue;
+      if (key.inFlight !== 0) continue;
+      if (!this.isAvailable(key, now)) continue;
+      if (this.isBetterCandidate(key, best, fallback)) {
+        best = key;
+        bestIndex = index;
       }
     }
 
@@ -170,11 +234,26 @@ export class KeyPool {
     return this.keys.some((key) => key.enabled);
   }
 
+  observeLatency(key, latencyMs) {
+    const value = Number(latencyMs);
+    if (!Number.isFinite(value) || value < 0) return;
+    key.stats.ewmaLatencyMs = updateEwma(key.stats.ewmaLatencyMs, value);
+    key.stats.latencySamples++;
+  }
+
+  observeTtft(key, ttftMs) {
+    const value = Number(ttftMs);
+    if (!Number.isFinite(value) || value < 0) return;
+    key.stats.ewmaTtftMs = updateEwma(key.stats.ewmaTtftMs, value);
+    key.stats.ttftSamples++;
+  }
+
   markSuccess(key, latencyMs, now = Date.now()) {
     key.stats.successes++;
     key.stats.lastStatus = 200;
     key.stats.lastLatencyMs = latencyMs;
     key.stats.lastUsedAt = now;
+    this.observeLatency(key, latencyMs);
   }
 
   markClientError(key, status, latencyMs, now = Date.now()) {

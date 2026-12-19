@@ -9,6 +9,8 @@
   },
   "scripts": {
     "start": "node src/index.js",
-    "test": "node --test"
+    "test": "node --test",
+    "check": "node scripts/check.mjs",
+    "bench:tps": "node scripts/bench-tps.mjs"
   }
 }

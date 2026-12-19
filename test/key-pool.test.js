@@ -138,6 +138,49 @@ test('bestEffortPick prefers available then cooling non-quarantined keys', () =>
   assert.equal(pool.bestEffortPick(1000)?.id, 'b');
 });
 
+test('pick breaks in-flight ties by latency health and pickIdle only takes unattempted idle keys', () => {
+  const pool = new KeyPool(KEYS);
+  pool.observeLatency(pool.keys[0], 500);
+  pool.observeLatency(pool.keys[1], 100);
+  pool.observeLatency(pool.keys[2], 300);
+
+  // All idle: the key with the lowest EWMA latency wins.
+  assert.equal(pool.pick(1000)?.id, 'b');
+  pool.acquire(pool.keys[1], 1000);
+  // Busy key is least-in-flight skipped; among idle available keys "c" is faster than "a".
+  assert.equal(pool.pick(1000)?.id, 'c');
+
+  // Hedging never reuses busy keys or already attempted keys.
+  assert.equal(pool.pickIdle(new Set(), 1000)?.id, 'c');
+  assert.equal(pool.pickIdle(new Set(['c']), 1000)?.id, 'a');
+  assert.equal(pool.pickIdle(new Set(['c', 'a']), 1000), null);
+
+  // Unavailable keys are skipped by pickIdle too.
+  pool.markRateLimited(pool.keys[0], 5000, null, 1000);
+  assert.equal(pool.pickIdle(new Set(['c']), 1000), null);
+});
+
+test('latency and TTFT EWMA track successful responses without exposing keys', () => {
+  const pool = new KeyPool([{ id: 'a', apiKey: 'sk-secret-a' }]);
+  const key = pool.keys[0];
+  pool.observeTtft(key, 100);
+  pool.observeTtft(key, 200);
+  assert.equal(key.stats.ewmaTtftMs, 130);
+  assert.equal(key.stats.ttftSamples, 2);
+
+  pool.markSuccess(key, 100, 1000);
+  assert.equal(key.stats.ewmaLatencyMs, 100);
+  pool.markSuccess(key, 200, 2000);
+  assert.equal(key.stats.ewmaLatencyMs, 130);
+  assert.equal(key.stats.latencySamples, 2);
+  assert.equal(key.stats.lastLatencyMs, 200);
+
+  const snapshot = pool.snapshot(3000);
+  assert.equal(snapshot.keys[0].ewmaLatencyMs, 130);
+  assert.equal(snapshot.keys[0].ewmaTtftMs, 130);
+  assert.equal(JSON.stringify(snapshot).includes('sk-secret'), false);
+});
+
 test('snapshot omits API keys and reports cooldown/quarantine state', () => {
   const pool = new KeyPool(KEYS);
   pool.acquire(pool.keys[0], 1000);

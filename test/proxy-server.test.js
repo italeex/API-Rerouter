@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { KeyPool } from '../src/key-pool.js';
 import { createProxyServer, parseRetryAfterMs } from '../src/proxy-server.js';
+import { HistoryStore } from '../src/history.js';
 
 const BASE_CONFIG = {
   host: '127.0.0.1',
@@ -51,12 +52,12 @@ async function startUpstream(handler) {
 async function startProxy({ upstreamUrl, keys = [
   { id: 'a', apiKey: 'sk-test-a' },
   { id: 'b', apiKey: 'sk-test-b' },
-], configOverrides = {} }) {
+], configOverrides = {}, history = null }) {
   const config = { ...BASE_CONFIG, upstreamBaseUrl: upstreamUrl, ...configOverrides };
   const pool = new KeyPool(keys);
-  const { server, stats } = createProxyServer({ config, pool });
-  const port = await listen(server);
-  return { server, port, baseUrl: `http://127.0.0.1:${port}`, stats, pool };
+  const proxy = createProxyServer({ config, pool, history });
+  const port = await listen(proxy.server);
+  return { ...proxy, port, baseUrl: `http://127.0.0.1:${port}` };
 }
 
 function chatRequest(baseUrl, body = { model: 'test/model', messages: [{ role: 'user', content: 'hi' }] }, init = {}) {
@@ -957,6 +958,221 @@ test('proxy does not hedge when no idle key is available', async () => {
     assert.equal(stats.keyPool.totalInFlight, 1);
   } finally {
     proxy.pool.release(proxy.pool.keys[1]);
+    await closeServer(proxy.server);
+    await closeServer(upstream.server);
+  }
+});
+
+test('proxy sends SSE keepalive comments while buffering a silent preamble', async () => {
+  let timer = null;
+  const upstream = await startUpstream((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'x-request-id': 'keepalive-1' });
+    res.write('data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n');
+    timer = setTimeout(() => {
+      res.write('data: {"choices":[{"delta":{"content":"late"},"finish_reason":"stop"}]}\n\n');
+      res.end('data: [DONE]\n\n');
+    }, 180);
+  });
+  const proxy = await startProxy({
+    upstreamUrl: upstream.url,
+    keys: [{ id: 'a', apiKey: 'sk-test-a' }],
+    configOverrides: { sseKeepaliveMs: 40, hedgeDelayMs: 0, headersTimeoutMs: 2000 },
+  });
+
+  try {
+    const res = await chatRequest(proxy.baseUrl, { model: 'test/model', stream: true, messages: [] });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-request-id'), 'keepalive-1');
+    const text = await res.text();
+    assert.match(text, /: keepalive\n\n/);
+    assert.match(text, /late/);
+    assert.match(text, /\[DONE\]/);
+
+    const stats = await (await fetch(`${proxy.baseUrl}/stats`)).json();
+    assert.ok(stats.sseKeepalives >= 1);
+    assert.equal(stats.completed, 1);
+    assert.equal(stats.failed, 0);
+  } finally {
+    if (timer) clearTimeout(timer);
+    await closeServer(proxy.server);
+    await closeServer(upstream.server);
+  }
+});
+
+test('proxy records safe history and serves the history API without secrets', async (t) => {
+  const history = new HistoryStore(':memory:');
+  t.after(() => history.close());
+  const upstream = await startUpstream((req, res, { json }) => {
+    if (req.headers.authorization === 'Bearer sk-test-a') {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '0.2' });
+      res.end(JSON.stringify({ error: { type: 'rate_limit_exceeded', message: 'slow down' } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      id: 'ok',
+      model: json?.model,
+      choices: [{ index: 0, message: { role: 'assistant', content: 'pong' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 4, completion_tokens: 6, total_tokens: 10 },
+    }));
+  });
+  const proxy = await startProxy({ upstreamUrl: upstream.url, history });
+
+  try {
+    const res = await chatRequest(proxy.baseUrl, {
+      model: 'secret/model',
+      stream: false,
+      messages: [{ role: 'user', content: 'top secret prompt' }],
+    }, { headers: { 'x-opencode-session': 'ses_history' } });
+    assert.equal(res.status, 200);
+    await res.text();
+
+    const list = await (await fetch(`${proxy.baseUrl}/history/requests?sessionId=ses_history`)).json();
+    assert.equal(list.total, 1);
+    const item = list.requests[0];
+    assert.equal(item.outcome, 'completed');
+    assert.equal(item.sessionId, 'ses_history');
+    assert.equal(item.model, 'secret/model');
+    assert.equal(item.attempts, 2);
+    assert.equal(item.retries, 1);
+    assert.equal(item.keyId, 'b');
+    assert.equal(item.usage.completionTokens, 6);
+
+    const detailRes = await fetch(`${proxy.baseUrl}/history/requests/${item.id}`);
+    assert.equal(detailRes.status, 200);
+    const detail = await detailRes.json();
+    assert.equal(detail.attempts.length, 2);
+    assert.equal(detail.attempts[0].keyId, 'a');
+    assert.equal(detail.attempts[0].failureKind, 'rate_limit');
+    assert.equal(detail.attempts[0].winner, false);
+    assert.equal(detail.attempts[1].keyId, 'b');
+    assert.equal(detail.attempts[1].winner, true);
+    assert.ok(detail.events.some((event) => event.type === 'retry'));
+    assert.ok(detail.events.some((event) => event.type === 'attempt_failure'));
+
+    const summary = await (await fetch(`${proxy.baseUrl}/history/stats?windowMs=3600000`)).json();
+    assert.equal(summary.requests.total, 1);
+    assert.equal(summary.requests.completed, 1);
+    assert.equal(summary.attempts.total, 2);
+    assert.equal(summary.retries.total, 1);
+    assert.equal(summary.failures.total, 0);
+    assert.equal(summary.keys.find((key) => key.id === 'a').failures, 1);
+    assert.equal(summary.keys.find((key) => key.id === 'b').wins, 1);
+
+    const serialized = JSON.stringify({ list, detail, summary });
+    assert.equal(serialized.includes('top secret prompt'), false);
+    assert.equal(serialized.includes('sk-test'), false);
+
+    const missing = await fetch(`${proxy.baseUrl}/history/requests/missing`);
+    assert.equal(missing.status, 404);
+    const filtered = await (await fetch(`${proxy.baseUrl}/history/requests?outcome=failed`)).json();
+    assert.equal(filtered.total, 0);
+  } finally {
+    await closeServer(proxy.server);
+    await closeServer(upstream.server);
+  }
+});
+
+test('global hedge budget suppresses concurrent hedges and records diagnostics', async () => {
+  const attempts = [];
+  const upstream = await startUpstream((req, res) => {
+    const auth = req.headers.authorization;
+    attempts.push(auth);
+    if (auth === 'Bearer sk-test-c') {
+      setTimeout(() => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ id: 'hedge', choices: [{ message: { content: 'from-hedge' } }] }));
+      }, 20);
+      return;
+    }
+    setTimeout(() => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: auth, choices: [{ message: { content: 'slow' } }] }));
+    }, 350);
+  });
+  const history = new HistoryStore(':memory:');
+  const proxy = await startProxy({
+    upstreamUrl: upstream.url,
+    keys: [
+      { id: 'a', apiKey: 'sk-test-a' },
+      { id: 'b', apiKey: 'sk-test-b' },
+      { id: 'c', apiKey: 'sk-test-c' },
+    ],
+    history,
+    configOverrides: {
+      hedgeDelayMs: 50,
+      maxConcurrentAttempts: 2,
+      maxConcurrentHedges: 1,
+      maxHedgesPerMinute: 10,
+      headersTimeoutMs: 2000,
+    },
+  });
+
+  try {
+    const [first, second] = await Promise.all([
+      chatRequest(proxy.baseUrl),
+      chatRequest(proxy.baseUrl),
+    ]);
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+    await Promise.all([first.text(), second.text()]);
+
+    const stats = await (await fetch(`${proxy.baseUrl}/stats`)).json();
+    assert.equal(stats.hedgedAttempts, 1);
+    assert.equal(stats.hedgeWins, 1);
+    assert.ok(stats.hedgeSuppressedConcurrent >= 1);
+    assert.equal(stats.hedgeSuppressedRate, 0);
+    assert.equal(stats.hedgeBudget.active, 0);
+    assert.equal(stats.hedgeBudget.suppressedConcurrent, stats.hedgeSuppressedConcurrent);
+    assert.equal(attempts.filter((auth) => auth === 'Bearer sk-test-c').length, 1);
+    assert.equal(stats.completed, 2);
+    assert.equal(stats.failed, 0);
+
+    const summary = history.summary({ windowMs: 60_000 });
+    assert.equal(summary.hedges.launches, 1);
+    assert.equal(summary.hedges.wins, 1);
+    assert.ok(summary.hedges.suppressedConcurrent >= 1);
+  } finally {
+    history.close();
+    await closeServer(proxy.server);
+    await closeServer(upstream.server);
+  }
+});
+
+test('hedge candidate selection prefers the fastest idle key', async () => {
+  const attempts = [];
+  const upstream = await startUpstream((req, res) => {
+    const auth = req.headers.authorization;
+    attempts.push(auth);
+    if (auth === 'Bearer sk-test-a') return; // slow primary stays silent
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ id: auth, choices: [{ message: { content: 'from-c' } }] }));
+  });
+  const proxy = await startProxy({
+    upstreamUrl: upstream.url,
+    keys: [
+      { id: 'a', apiKey: 'sk-test-a' },
+      { id: 'b', apiKey: 'sk-test-b' },
+      { id: 'c', apiKey: 'sk-test-c' },
+    ],
+    configOverrides: { hedgeDelayMs: 60, maxConcurrentAttempts: 2, headersTimeoutMs: 2000 },
+  });
+
+  try {
+    proxy.pool.observeLatency(proxy.pool.keys[0], 10);
+    proxy.pool.observeLatency(proxy.pool.keys[1], 500);
+    proxy.pool.observeLatency(proxy.pool.keys[2], 100);
+    const res = await chatRequest(proxy.baseUrl);
+    assert.equal(res.status, 200);
+    assert.match(await res.text(), /from-c/);
+    assert.deepEqual(attempts, ['Bearer sk-test-a', 'Bearer sk-test-c']);
+
+    const stats = await (await fetch(`${proxy.baseUrl}/stats`)).json();
+    assert.equal(stats.hedgeWins, 1);
+    assert.equal(stats.keyPool.keys[1].successes, 0);
+    assert.equal(stats.keyPool.keys[2].successes, 1);
+    assert.equal(stats.keyPool.totalInFlight, 0);
+  } finally {
     await closeServer(proxy.server);
     await closeServer(upstream.server);
   }

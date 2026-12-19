@@ -148,7 +148,23 @@ function readRequestBody(req, maxBytes) {
 function respondWithFailure(res, failure, pool) {
   if (res.writableEnded || res.destroyed) return;
   if (res.headersSent) {
-    res.destroy();
+    const contentType = String(res.getHeader?.('content-type') || '');
+    if (contentType.includes('text/event-stream')) {
+      const payload = openaiError(
+        failure?.status ?? 502,
+        failure?.message || 'Upstream request failed',
+        failure?.type || 'upstream_error',
+        failure?.code ?? null,
+      );
+      try {
+        res.write(`event: error\ndata: ${JSON.stringify(payload)}\n\n`);
+        res.end('data: [DONE]\n\n');
+      } catch {
+        res.destroy();
+      }
+    } else {
+      res.destroy();
+    }
     return;
   }
 
@@ -191,8 +207,17 @@ export function createProxyStats() {
     upstreamErrors: 0,
     repairedStreams: 0,
     hedgedAttempts: 0,
+    hedgeWins: 0,
+    hedgeLosses: 0,
+    hedgeSuppressed: 0,
+    hedgeSuppressedConcurrent: 0,
+    hedgeSuppressedRate: 0,
     rateLimitedAttempts: 0,
     queueWaits: 0,
+    emptyStreams: 0,
+    timeouts: 0,
+    networkErrors: 0,
+    sseKeepalives: 0,
     tokens: {
       prompt: 0,
       completion: 0,
@@ -453,14 +478,98 @@ function createUsageTap(isEventStream) {
   return tap;
 }
 
+function safeFailure(failure) {
+  if (!failure || typeof failure !== 'object') return null;
+  return {
+    kind: typeof failure.kind === 'string' ? failure.kind : null,
+    code: typeof failure.code === 'string' ? failure.code : null,
+    status: Number.isFinite(failure.status) ? failure.status : null,
+  };
+}
+
 export function createProxyServer({
   config,
   pool,
   fetchImpl = globalThis.fetch,
   telemetry = new Telemetry(),
   dashboard = null,
+  history = null,
   stats = createProxyStats(),
 }) {
+  let draining = false;
+  const hedgeBudget = {
+    active: new Set(),
+    launches: [],
+    suppressedConcurrent: 0,
+    suppressedRate: 0,
+  };
+
+  function pruneHedgeLaunches(now = Date.now()) {
+    const cutoff = now - 60_000;
+    while (hedgeBudget.launches.length > 0 && hedgeBudget.launches[0] < cutoff) {
+      hedgeBudget.launches.shift();
+    }
+  }
+
+  function checkHedgeBudget(now = Date.now()) {
+    pruneHedgeLaunches(now);
+    const maxConcurrentHedges = Number.isFinite(config.maxConcurrentHedges)
+      ? Math.max(0, Math.floor(config.maxConcurrentHedges))
+      : 2;
+    const maxHedgesPerMinute = Number.isFinite(config.maxHedgesPerMinute)
+      ? Math.max(0, Math.floor(config.maxHedgesPerMinute))
+      : 30;
+    if (maxConcurrentHedges === 0 || maxHedgesPerMinute === 0) {
+      return { allowed: false, reason: 'disabled' };
+    }
+    if (hedgeBudget.active.size >= maxConcurrentHedges) {
+      return { allowed: false, reason: 'concurrent' };
+    }
+    if (hedgeBudget.launches.length >= maxHedgesPerMinute) {
+      return { allowed: false, reason: 'rate' };
+    }
+    return { allowed: true, reason: null };
+  }
+
+  function hedgeBudgetSnapshot(now = Date.now()) {
+    pruneHedgeLaunches(now);
+    return {
+      active: hedgeBudget.active.size,
+      launchesLastMinute: hedgeBudget.launches.length,
+      maxConcurrentHedges: Number.isFinite(config.maxConcurrentHedges) ? config.maxConcurrentHedges : 2,
+      maxHedgesPerMinute: Number.isFinite(config.maxHedgesPerMinute) ? config.maxHedgesPerMinute : 30,
+      suppressedConcurrent: hedgeBudget.suppressedConcurrent,
+      suppressedRate: hedgeBudget.suppressedRate,
+    };
+  }
+
+  function beginDrain() {
+    draining = true;
+  }
+
+  async function waitForIdle(timeoutMs = 15_000) {
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    while (stats.active > 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    return stats.active === 0;
+  }
+
+  function parseHistoryBounds(url, now = Date.now()) {
+    const sinceRaw = url.searchParams.get('since');
+    const untilRaw = url.searchParams.get('until');
+    const windowRaw = url.searchParams.get('windowMs');
+    const since = sinceRaw !== null && sinceRaw !== '' && Number.isFinite(Number(sinceRaw))
+      ? Number(sinceRaw)
+      : null;
+    const until = untilRaw !== null && untilRaw !== '' && Number.isFinite(Number(untilRaw))
+      ? Number(untilRaw)
+      : now;
+    const windowMs = windowRaw !== null && windowRaw !== '' && Number.isFinite(Number(windowRaw))
+      ? Math.max(0, Number(windowRaw))
+      : null;
+    return { since, until, windowMs };
+  }
 
   async function handleModels(req, res) {
     const key = pool.bestEffortPick();
@@ -552,13 +661,93 @@ export function createProxyServer({
     const parentSessionIdHeader = req.headers['x-opencode-parent-session-id'] ??
       req.headers['x-parent-session-id'] ??
       null;
+    const requestStartedAt = Date.now();
     const telemetryId = telemetry.start({
+      startedAt: requestStartedAt,
       sessionId: sessionIdHeader,
       parentSessionId: parentSessionIdHeader,
       model: requestMeta.model,
       stream: requestMeta.stream,
       userAgent: req.headers['user-agent'] || null,
     });
+
+    const recordEvent = (type, { keyId = null, attemptIndex = null, data = null } = {}) => {
+      if (!history) return;
+      try {
+        history.recordEvent({
+          requestId: telemetryId,
+          at: Date.now(),
+          type,
+          keyId,
+          attemptIndex,
+          data,
+        });
+      } catch {
+        // Diagnostics must never break request handling.
+      }
+    };
+
+    const writeAttempt = (attempt, patch = {}) => {
+      const previous = attempt.history || {};
+      const next = { ...previous, ...patch };
+      if (next.endedAt != null && patch.durationMs === undefined) {
+        next.durationMs = Math.max(0, next.endedAt - attempt.attemptStarted);
+      }
+      if (attempt.headersMs != null && next.headersMs === undefined) {
+        next.headersMs = attempt.headersMs;
+      }
+      attempt.history = next;
+      telemetry.updateAttempt(telemetryId, attempt.index, {
+        endedAt: next.endedAt,
+        durationMs: next.durationMs,
+        outcome: next.outcome,
+        resultKind: next.resultKind,
+        status: next.status,
+        failureKind: next.failureKind,
+        failureCode: next.failureCode,
+        ttftMs: next.ttftMs,
+        generationMs: next.generationMs,
+        streamMs: next.streamMs,
+        completionTokens: next.completionTokens,
+        winner: next.winner === true,
+      });
+      if (history) {
+        try {
+          history.recordAttempt({
+            requestId: telemetryId,
+            attemptIndex: attempt.index,
+            keyId: attempt.key.id,
+            hedged: attempt.hedged,
+            hedgeIdleMs: attempt.hedgeIdleMs,
+            startedAt: attempt.attemptStarted,
+            ...next,
+          });
+        } catch {
+          // Diagnostics must never break request handling.
+        }
+      }
+    };
+
+    if (history) {
+      try {
+        history.startRequest({
+          id: telemetryId,
+          startedAt: requestStartedAt,
+          endpoint: '/v1/chat/completions',
+          sessionId: sessionIdHeader,
+          parentSessionId: parentSessionIdHeader,
+          model: requestMeta.model,
+          stream: requestMeta.stream,
+          userAgent: req.headers['user-agent'] || null,
+          keyIds: [],
+          attempts: 0,
+          retries: 0,
+          hedgedAttempts: 0,
+        });
+      } catch {
+        // Diagnostics must never break request handling.
+      }
+    }
 
     const onClose = () => {
       if (!res.writableFinished) {
@@ -567,6 +756,20 @@ export function createProxyServer({
       }
     };
     res.on('close', onClose);
+
+    let sseSoftCommitted = false;
+    const softCommitSse = (upstreamRes) => {
+      if (res.writableEnded || res.destroyed) return false;
+      if (!res.headersSent) {
+        if (sseSoftCommitted) return false;
+        const headers = pickResponseHeaders(upstreamRes.headers);
+        if (!headers['content-type']) headers['content-type'] = 'text/event-stream; charset=utf-8';
+        res.writeHead(upstreamRes.status || 200, headers);
+        res.flushHeaders?.();
+        sseSoftCommitted = true;
+      }
+      return true;
+    };
 
     const queueDeadline = Date.now() + config.maxQueueWaitMs;
     const hedgeDelayMs = Number.isFinite(config.hedgeDelayMs) ? Math.max(0, config.hedgeDelayMs) : 8_000;
@@ -578,30 +781,84 @@ export function createProxyServer({
     let lastFailure = null;
     const attemptedKeyIds = new Set();
 
-    const pickHedgeKey = () => {
-      const now = Date.now();
-      const count = pool.keys.length;
-      for (let offset = 0; offset < count; offset++) {
-        const index = (pool.rr + offset) % count;
-        const candidate = pool.keys[index];
-        if (attemptedKeyIds.has(candidate.id)) continue;
-        if (!pool.isAvailable(candidate, now)) continue;
-        if (candidate.inFlight !== 0) continue;
-        pool.rr = (index + 1) % count;
-        return candidate;
+    const pickHedgeKey = () => pool.pickIdle(attemptedKeyIds, Date.now());
+
+    const finalizeAttempt = (attempt, result = { kind: 'cancelled' }) => {
+      if (attempt.historyFinalized) return;
+      attempt.historyFinalized = true;
+      const endedAt = Date.now();
+      if (result.kind === 'cancelled') {
+        writeAttempt(attempt, { endedAt, outcome: 'cancelled', resultKind: 'cancelled' });
+        return;
       }
-      return null;
+      if (result.kind === 'retryable') {
+        const failure = safeFailure(result.failure) || {};
+        writeAttempt(attempt, {
+          endedAt,
+          outcome: 'failed',
+          resultKind: 'retryable',
+          status: failure.status,
+          failureKind: failure.kind,
+          failureCode: failure.code,
+        });
+        recordEvent('attempt_failure', {
+          keyId: attempt.key.id,
+          attemptIndex: attempt.index,
+          data: { ...failure, hedged: attempt.hedged },
+        });
+        return;
+      }
+      if (result.kind === 'client_error') {
+        const status = Number.isFinite(result.status) ? result.status : null;
+        writeAttempt(attempt, {
+          endedAt,
+          outcome: 'client_error',
+          resultKind: 'client_error',
+          status,
+          failureKind: 'client_error',
+          failureCode: status != null ? `http_${status}` : null,
+        });
+        recordEvent('client_error', {
+          keyId: attempt.key.id,
+          attemptIndex: attempt.index,
+          data: { status },
+        });
+        return;
+      }
+      writeAttempt(attempt, { endedAt, outcome: 'completed', resultKind: result.kind });
     };
 
-    const startAttempt = (key, { hedged = false } = {}) => {
+    const startAttempt = (key, { hedged = false, hedgeIdleMs = null } = {}) => {
       attempts++;
       attemptedKeyIds.add(key.id);
       if (attempts > 1) stats.retries++;
       if (hedged) stats.hedgedAttempts++;
-      telemetry.attempt(telemetryId, key.id);
-      pool.acquire(key);
-
       const attemptStarted = Date.now();
+      const telemetryDetail = telemetry.attempt(telemetryId, key.id, {
+        hedged,
+        startedAt: attemptStarted,
+        hedgeIdleMs,
+      });
+      const attemptIndex = telemetryDetail?.index ?? attempts;
+      pool.acquire(key);
+      if (hedged) {
+        recordEvent('hedge_launch', {
+          keyId: key.id,
+          attemptIndex,
+          data: {
+            hedgeIdleMs: Number.isFinite(hedgeIdleMs) ? Math.round(hedgeIdleMs) : null,
+            hedgeDelayMs,
+            attempts,
+          },
+        });
+      } else if (attempts > 1) {
+        recordEvent('retry', {
+          keyId: key.id,
+          attemptIndex,
+          data: { previousFailure: safeFailure(lastFailure) },
+        });
+      }
+
       const attemptCtrl = new AbortController();
       let cancelled = false;
       let released = false;
@@ -625,10 +882,21 @@ export function createProxyServer({
 
       const attempt = {
         key,
+        index: attemptIndex,
+        hedged,
+        hedgeIdleMs,
         attemptStarted,
         lastActivityAt: attemptStarted,
+        headersMs: null,
         settled: false,
         result: null,
+        history: {
+          startedAt: attemptStarted,
+          outcome: null,
+          resultKind: null,
+          status: null,
+          winner: false,
+        },
         cancel() {
           if (cancelled) return;
           cancelled = true;
@@ -637,8 +905,14 @@ export function createProxyServer({
         release,
         promise: null,
       };
+      writeAttempt(attempt, {});
+      if (hedged) {
+        hedgeBudget.active.add(attempt);
+        hedgeBudget.launches.push(attemptStarted);
+        pruneHedgeLaunches(attemptStarted);
+      }
 
-      attempt.promise = (async () => {
+      const rawPromise = (async () => {
         timer = setTimeout(() => {
           timedOut = true;
           attemptCtrl.abort();
@@ -692,6 +966,7 @@ export function createProxyServer({
           timer = null;
         }
         const latencyMs = Date.now() - attemptStarted;
+        attempt.headersMs = latencyMs;
         attempt.lastActivityAt = Date.now();
 
         if (upstreamRes.status >= 200 && upstreamRes.status < 300) {
@@ -712,92 +987,132 @@ export function createProxyServer({
               attemptCtrl.abort();
             }, config.headersTimeoutMs);
 
-            try {
-              while (!usable && iterator) {
-                const { value, done } = await iterator.next();
-                if (done) break;
-                const chunk = Buffer.from(value);
-                attempt.lastActivityAt = Date.now();
-                buffered.push(chunk);
-                bufferedBytes += chunk.length;
-                if (inspector.push(chunk)) {
-                  usable = true;
-                } else if (bufferedBytes >= EMPTY_SSE_BUFFER_LIMIT_BYTES) {
-                  // Safety valve: do not buffer an unbounded preamble forever.
-                  usable = true;
-                }
+            const keepaliveMs = Number.isFinite(config.sseKeepaliveMs)
+              ? Math.max(0, config.sseKeepaliveMs)
+              : 15_000;
+            let keepaliveTimer = null;
+            let keepaliveLogged = false;
+            const stopKeepalive = () => {
+              if (keepaliveTimer) {
+                clearInterval(keepaliveTimer);
+                keepaliveTimer = null;
               }
-              if (!usable) usable = inspector.finish();
-            } catch (err) {
+            };
+            if (keepaliveMs > 0) {
+              keepaliveTimer = setInterval(() => {
+                if (res.writableEnded || res.destroyed || isAborted()) return;
+                if (!softCommitSse(upstreamRes)) return;
+                try {
+                  res.write(': keepalive\n\n');
+                  stats.sseKeepalives++;
+                  if (!keepaliveLogged) {
+                    keepaliveLogged = true;
+                    recordEvent('sse_keepalive', {
+                      keyId: key.id,
+                      attemptIndex: attempt.index,
+                      data: { intervalMs: keepaliveMs },
+                    });
+                  }
+                } catch {
+                  // Client went away; abort handling cleans up the attempt.
+                }
+              }, keepaliveMs);
+              keepaliveTimer.unref?.();
+            }
+
+            try {
+              try {
+                while (!usable && iterator) {
+                  const { value, done } = await iterator.next();
+                  if (done) break;
+                  const chunk = Buffer.from(value);
+                  attempt.lastActivityAt = Date.now();
+                  buffered.push(chunk);
+                  bufferedBytes += chunk.length;
+                  if (inspector.push(chunk)) {
+                    usable = true;
+                  } else if (bufferedBytes >= EMPTY_SSE_BUFFER_LIMIT_BYTES) {
+                    // Safety valve: do not buffer an unbounded preamble forever.
+                    usable = true;
+                  }
+                }
+                if (!usable) usable = inspector.finish();
+              } catch (err) {
+                if (timer) {
+                  clearTimeout(timer);
+                  timer = null;
+                }
+                await closeStreamIterator(iterator);
+                if (isAborted()) {
+                  release();
+                  return { kind: 'cancelled' };
+                }
+                pool.markNetworkError(key, config.serverErrorCooldownMs, Date.now() - attemptStarted);
+                release();
+                stats.upstreamErrors++;
+                stats.networkErrors++;
+                if (timedOut) stats.timeouts++;
+                return {
+                  kind: 'retryable',
+                  failure: timedOut ? {
+                    kind: 'timeout',
+                    status: 504,
+                    message: 'Upstream stream timeout',
+                    type: 'upstream_timeout',
+                    code: 'timeout',
+                  } : {
+                    kind: 'network',
+                    status: 502,
+                    message: `Upstream stream failed: ${err?.message || err}`,
+                    type: 'upstream_error',
+                    code: 'network_error',
+                  },
+                };
+              }
+
               if (timer) {
                 clearTimeout(timer);
                 timer = null;
               }
-              await closeStreamIterator(iterator);
+
               if (isAborted()) {
+                await closeStreamIterator(iterator);
                 release();
                 return { kind: 'cancelled' };
               }
-              pool.markNetworkError(key, config.serverErrorCooldownMs, Date.now() - attemptStarted);
-              release();
-              stats.upstreamErrors++;
+
+              if (!usable) {
+                await closeStreamIterator(iterator);
+                const emptyLatencyMs = Date.now() - attemptStarted;
+                pool.markServerError(key, 502, config.serverErrorCooldownMs, emptyLatencyMs);
+                release();
+                stats.upstreamErrors++;
+                stats.emptyStreams++;
+                return {
+                  kind: 'retryable',
+                  failure: {
+                    kind: 'empty_stream',
+                    status: 502,
+                    message: 'Upstream returned an SSE stream without usable content',
+                    type: 'upstream_error',
+                    code: 'empty_stream',
+                  },
+                };
+              }
+
               return {
-                kind: 'retryable',
-                failure: timedOut ? {
-                  kind: 'timeout',
-                  status: 504,
-                  message: 'Upstream stream timeout',
-                  type: 'upstream_timeout',
-                  code: 'timeout',
-                } : {
-                  kind: 'network',
-                  status: 502,
-                  message: `Upstream stream failed: ${err?.message || err}`,
-                  type: 'upstream_error',
-                  code: 'network_error',
-                },
+                kind: 'committed-sse',
+                key,
+                upstreamRes,
+                iterator,
+                buffered,
+                attemptStarted,
+                release,
+                latencyMs,
               };
+            } finally {
+              stopKeepalive();
             }
-
-            if (timer) {
-              clearTimeout(timer);
-              timer = null;
-            }
-
-            if (isAborted()) {
-              await closeStreamIterator(iterator);
-              release();
-              return { kind: 'cancelled' };
-            }
-
-            if (!usable) {
-              await closeStreamIterator(iterator);
-              const emptyLatencyMs = Date.now() - attemptStarted;
-              pool.markServerError(key, 502, config.serverErrorCooldownMs, emptyLatencyMs);
-              release();
-              stats.upstreamErrors++;
-              return {
-                kind: 'retryable',
-                failure: {
-                  kind: 'empty_stream',
-                  status: 502,
-                  message: 'Upstream returned an SSE stream without usable content',
-                  type: 'upstream_error',
-                  code: 'empty_stream',
-                },
-              };
-            }
-
-            return {
-              kind: 'committed-sse',
-              key,
-              upstreamRes,
-              iterator,
-              buffered,
-              attemptStarted,
-              release,
-              latencyMs,
-            };
           }
 
           return {
@@ -916,6 +1231,14 @@ export function createProxyServer({
         };
       });
 
+      attempt.promise = rawPromise.then((result) => {
+        if (hedged) hedgeBudget.active.delete(attempt);
+        if (result?.kind !== 'committed-sse' && result?.kind !== 'committed-json') {
+          finalizeAttempt(attempt, result);
+        }
+        return result;
+      });
+
       return attempt;
     };
 
@@ -925,11 +1248,15 @@ export function createProxyServer({
 
         if (attempts >= config.maxAttempts) {
           stats.failed++;
-          respondWithFailure(res, lastFailure || {
+          const failure = lastFailure || {
+            kind: 'max_attempts',
+            code: 'max_attempts',
             status: 502,
             message: 'Too many upstream attempts',
             type: 'upstream_error',
-          }, pool);
+          };
+          lastFailure = failure;
+          respondWithFailure(res, failure, pool);
           return;
         }
 
@@ -939,22 +1266,30 @@ export function createProxyServer({
           const now = Date.now();
           if (!Number.isFinite(nextAt)) {
             stats.failed++;
-            respondWithFailure(res, lastFailure || {
+            const failure = lastFailure || {
+              kind: 'no_keys',
+              code: 'no_keys',
               status: 503,
               message: 'No enabled keys available',
               type: 'no_keys',
-            }, pool);
+            };
+            lastFailure = failure;
+            respondWithFailure(res, failure, pool);
             return;
           }
 
           const waitMs = Math.max(0, nextAt - now);
           if (now + waitMs > queueDeadline) {
             stats.failed++;
-            respondWithFailure(res, lastFailure || {
+            const failure = lastFailure || {
+              kind: 'no_keys',
+              code: 'no_keys',
               status: 503,
               message: 'All keys are cooling down or quarantined',
               type: 'no_keys',
-            }, pool);
+            };
+            lastFailure = failure;
+            respondWithFailure(res, failure, pool);
             return;
           }
 
@@ -966,6 +1301,7 @@ export function createProxyServer({
 
         const active = new Set();
         const events = [];
+        const hedgeSuppressedReasons = new Set();
         let wake = null;
 
         const pushEvent = (event) => {
@@ -998,8 +1334,8 @@ export function createProxyServer({
           }
         });
 
-        const launch = (attemptKey, hedged) => {
-          const attempt = startAttempt(attemptKey, { hedged });
+        const launch = (attemptKey, hedged, hedgeIdleMs = null) => {
+          const attempt = startAttempt(attemptKey, { hedged, hedgeIdleMs });
           active.add(attempt);
           attempt.promise.then((result) => {
             if (!active.has(attempt)) return;
@@ -1014,6 +1350,18 @@ export function createProxyServer({
           const others = [...active];
           active.clear();
           for (const other of others) {
+            if (other.hedged) {
+              stats.hedgeLosses++;
+              recordEvent('hedge_loss', {
+                keyId: other.key.id,
+                attemptIndex: other.index,
+                data: {
+                  reason: other.settled
+                    ? (other.result?.failure?.kind || other.result?.kind || 'failed')
+                    : 'cancelled',
+                },
+              });
+            }
             if (!other.settled) other.cancel();
             else if (other.result?.kind === 'committed-sse' || other.result?.kind === 'committed-json') {
               other.cancel();
@@ -1026,8 +1374,28 @@ export function createProxyServer({
             if (otherResult?.kind === 'committed-sse') {
               await closeStreamIterator(otherResult.iterator);
               otherResult.release();
+              if (!other.historyFinalized) {
+                other.historyFinalized = true;
+                writeAttempt(other, {
+                  endedAt: Date.now(),
+                  outcome: 'cancelled',
+                  resultKind: 'cancelled',
+                  status: otherResult.upstreamRes?.status ?? null,
+                  winner: false,
+                });
+              }
             } else if (otherResult?.kind === 'committed-json') {
               otherResult.release();
+              if (!other.historyFinalized) {
+                other.historyFinalized = true;
+                writeAttempt(other, {
+                  endedAt: Date.now(),
+                  outcome: 'cancelled',
+                  resultKind: 'cancelled',
+                  status: otherResult.upstreamRes?.status ?? null,
+                  winner: false,
+                });
+              }
             }
           }
         };
@@ -1054,13 +1422,37 @@ export function createProxyServer({
             }
             const idleForMs = Date.now() - latestActivity;
             if (idleForMs >= hedgeDelayMs) {
-              const candidate = pickHedgeKey();
-              if (candidate) {
-                launch(candidate, true);
-                continue;
+              const budget = checkHedgeBudget();
+              if (!budget.allowed) {
+                if (!hedgeSuppressedReasons.has(budget.reason)) {
+                  hedgeSuppressedReasons.add(budget.reason);
+                  stats.hedgeSuppressed++;
+                  if (budget.reason === 'concurrent') {
+                    stats.hedgeSuppressedConcurrent++;
+                    hedgeBudget.suppressedConcurrent++;
+                  } else if (budget.reason === 'rate') {
+                    stats.hedgeSuppressedRate++;
+                    hedgeBudget.suppressedRate++;
+                  }
+                  recordEvent('hedge_suppressed', {
+                    data: {
+                      reason: budget.reason,
+                      idleForMs: Math.round(idleForMs),
+                      hedgeDelayMs,
+                    },
+                  });
+                }
+                timeoutMs = 1000;
+              } else {
+                const candidate = pickHedgeKey();
+                if (candidate) {
+                  launch(candidate, true, idleForMs);
+                  hedgeSuppressedReasons.clear();
+                  continue;
+                }
+                // All keys are busy; re-check shortly or wait for an attempt event.
+                timeoutMs = 1000;
               }
-              // All keys are busy; re-check shortly or wait for an attempt event.
-              timeoutMs = 1000;
             } else {
               timeoutMs = hedgeDelayMs - idleForMs;
             }
@@ -1074,20 +1466,43 @@ export function createProxyServer({
           if (result.kind === 'cancelled') continue;
 
           if (result.kind === 'retryable') {
+            if (attempt.hedged) {
+              stats.hedgeLosses++;
+              recordEvent('hedge_loss', {
+                keyId: attempt.key.id,
+                attemptIndex: attempt.index,
+                data: { reason: result.failure?.kind || 'retryable' },
+              });
+            }
             lastFailure = result.failure;
             continue;
           }
 
           if (result.kind === 'client_error') {
             await discardOtherAttempts();
+            lastFailure = {
+              kind: 'client_error',
+              status: result.status,
+              code: result.status != null ? `http_${result.status}` : null,
+              message: 'Upstream rejected the request as invalid',
+            };
             stats.failed++;
             sendRawResponse(res, result.status, result.body, result.headers);
             return;
           }
 
           if (result.kind === 'committed-sse' || result.kind === 'committed-json') {
+            if (attempt.hedged) {
+              stats.hedgeWins++;
+              recordEvent('hedge_win', {
+                keyId: attempt.key.id,
+                attemptIndex: attempt.index,
+                data: { stream: result.kind === 'committed-sse' },
+              });
+            }
             await discardOtherAttempts();
 
+            const winningAttempt = attempt;
             const winner = result;
             const { key: winnerKey, upstreamRes, attemptStarted, release } = winner;
             telemetry.setKey(telemetryId, winnerKey.id);
@@ -1102,14 +1517,24 @@ export function createProxyServer({
 
             const headers = pickResponseHeaders(upstreamRes.headers);
             if (!headers['content-type']) headers['content-type'] = 'application/json';
-            res.writeHead(upstreamRes.status, headers);
-            res.flushHeaders?.();
+            if (!res.headersSent) {
+              res.writeHead(upstreamRes.status, headers);
+              res.flushHeaders?.();
+            }
 
             if (result.kind === 'committed-json') {
               if (!upstreamRes.body) {
                 release();
                 res.end();
                 completedOk = true;
+                winningAttempt.historyFinalized = true;
+                writeAttempt(winningAttempt, {
+                  endedAt: Date.now(),
+                  outcome: 'completed',
+                  resultKind: result.kind,
+                  status: upstreamRes.status,
+                  winner: true,
+                });
                 return;
               }
               const tap = createUsageTap(false);
@@ -1125,13 +1550,26 @@ export function createProxyServer({
                 // per-request TPS divides all completion tokens by the full upstream
                 // response time (TTFT is reported separately).
                 const generationMs = Math.max(1, endedAt - attemptStarted);
+                const ttftMs = summary.firstChunkAt != null ? Math.max(0, summary.firstChunkAt - attemptStarted) : null;
                 if (summary.usage || summary.firstChunkAt) {
                   telemetry.setUsage(telemetryId, {
                     usage: summary.usage,
-                    ttftMs: summary.firstChunkAt != null ? Math.max(0, summary.firstChunkAt - attemptStarted) : null,
+                    ttftMs,
                     generationMs,
                   });
                 }
+                if (ttftMs != null) pool.observeTtft(winnerKey, ttftMs);
+                winningAttempt.historyFinalized = true;
+                writeAttempt(winningAttempt, {
+                  endedAt,
+                  outcome: completedOk ? 'completed' : (clientGone ? 'cancelled' : 'failed'),
+                  resultKind: result.kind,
+                  status: upstreamRes.status,
+                  ttftMs,
+                  generationMs,
+                  completionTokens: summary.usage?.completionTokens ?? null,
+                  winner: completedOk,
+                });
                 release();
               }
               return;
@@ -1159,20 +1597,48 @@ export function createProxyServer({
             } catch (err) {
               if (!res.destroyed) res.destroy(err);
             } finally {
-              if (guard.summary().injected > 0) stats.repairedStreams++;
+              const guardSummary = guard.summary();
+              if (guardSummary.injected > 0) {
+                stats.repairedStreams++;
+                recordEvent('stream_repaired', {
+                  keyId: winnerKey.id,
+                  attemptIndex: winningAttempt.index,
+                  data: { injected: guardSummary.injected },
+                });
+              }
               const summary = tap.summary();
               const endedAt = summary.lastChunkAt || Date.now();
               // Reasoning tokens are generated before the first visible chunk, so
               // per-request TPS divides all completion tokens by the full upstream
               // response time (TTFT is reported separately).
               const generationMs = Math.max(1, endedAt - attemptStarted);
+              const ttftMs = summary.firstChunkAt != null ? Math.max(0, summary.firstChunkAt - attemptStarted) : null;
+              const streamMs = summary.firstChunkAt != null &&
+                summary.lastChunkAt != null &&
+                summary.lastChunkAt > summary.firstChunkAt
+                ? Math.max(1, summary.lastChunkAt - summary.firstChunkAt)
+                : null;
               if (summary.usage || summary.firstChunkAt) {
                 telemetry.setUsage(telemetryId, {
                   usage: summary.usage,
-                  ttftMs: summary.firstChunkAt != null ? Math.max(0, summary.firstChunkAt - attemptStarted) : null,
+                  ttftMs,
                   generationMs,
+                  streamMs,
                 });
               }
+              if (ttftMs != null) pool.observeTtft(winnerKey, ttftMs);
+              winningAttempt.historyFinalized = true;
+              writeAttempt(winningAttempt, {
+                endedAt,
+                outcome: completedOk ? 'completed' : (clientGone ? 'cancelled' : 'failed'),
+                resultKind: result.kind,
+                status: upstreamRes.status,
+                ttftMs,
+                generationMs,
+                streamMs,
+                completionTokens: summary.usage?.completionTokens ?? null,
+                winner: completedOk,
+              });
               release();
             }
             return;
@@ -1184,9 +1650,19 @@ export function createProxyServer({
       stats.active--;
       const aborted = clientGone && !completedOk;
       if (aborted) stats.aborted++;
+      const outcome = aborted ? 'aborted' : completedOk ? 'completed' : 'failed';
+      const status = res.headersSent ? res.statusCode : null;
+      const failure = outcome === 'failed'
+        ? (safeFailure(lastFailure) || {
+          kind: 'upstream_error',
+          code: lastFailure?.code ?? null,
+          status: status ?? (lastFailure?.status ?? 502),
+        })
+        : null;
       const finished = telemetry.finish(telemetryId, {
-        status: res.headersSent ? res.statusCode : null,
-        outcome: aborted ? 'aborted' : completedOk ? 'completed' : 'failed',
+        status,
+        outcome,
+        failure,
       });
       if (finished?.usage) {
         stats.tokens.prompt += finished.usage.promptTokens || 0;
@@ -1194,6 +1670,28 @@ export function createProxyServer({
         stats.tokens.reasoning += finished.usage.reasoningTokens || 0;
         stats.tokens.cached += finished.usage.cachedTokens || 0;
         stats.tokens.total += finished.usage.totalTokens || 0;
+      }
+      if (history && finished) {
+        try {
+          history.finishRequest({
+            ...finished,
+            endpoint: finished.endpoint || '/v1/chat/completions',
+            failure: finished.failure || failure,
+          });
+          if (outcome === 'failed') {
+            recordEvent('request_failed', {
+              keyId: finished.keyId,
+              data: { outcome, status, failure: finished.failure || failure },
+            });
+          } else if (outcome === 'aborted') {
+            recordEvent('request_aborted', {
+              keyId: finished.keyId,
+              data: { outcome, status },
+            });
+          }
+        } catch {
+          // History persistence must never break proxy responses.
+        }
       }
     }
   }
@@ -1211,12 +1709,25 @@ export function createProxyServer({
       return;
     }
 
+    if (draining && (url.pathname === '/v1/chat/completions' || url.pathname === '/v1/models')) {
+      sendJson(
+        res,
+        503,
+        openaiError(503, 'Rerouter is shutting down', 'proxy_draining', 'draining'),
+        { 'retry-after': '1' },
+      );
+      return;
+    }
+
     if (url.pathname === '/health' && req.method === 'GET') {
       sendJson(res, 200, {
         ok: true,
         service: 'Rerouter',
+        draining,
+        activeRequests: stats.active,
         keys: pool.keys.length,
         enabledKeys: pool.keys.filter((key) => key.enabled).length,
+        hedgeBudget: hedgeBudgetSnapshot(),
       });
       return;
     }
@@ -1225,10 +1736,89 @@ export function createProxyServer({
       const tps = telemetry.snapshot({ limit: 0 }).tps;
       sendJson(res, 200, {
         uptimeMs: Date.now() - stats.startedAt,
+        draining,
         ...stats,
         tps,
+        hedgeBudget: hedgeBudgetSnapshot(),
         keyPool: pool.snapshot(),
       });
+      return;
+    }
+
+    if (history && url.pathname === '/history/requests' && req.method === 'GET') {
+      try {
+        const { since, until } = parseHistoryBounds(url);
+        const streamRaw = url.searchParams.get('stream');
+        const result = history.queryRequests({
+          limit: url.searchParams.get('limit') ?? 50,
+          offset: url.searchParams.get('offset') ?? 0,
+          since,
+          until: url.searchParams.has('until') ? until : null,
+          outcome: url.searchParams.get('outcome') || null,
+          keyId: url.searchParams.get('keyId') || null,
+          sessionId: url.searchParams.get('sessionId') || null,
+          model: url.searchParams.get('model') || null,
+          stream: streamRaw === 'true' ? true : streamRaw === 'false' ? false : null,
+        });
+        sendJson(res, 200, result, {
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        });
+      } catch {
+        sendJson(res, 500, { ok: false, error: 'History query failed' }, {
+          'cache-control': 'no-store',
+        });
+      }
+      return;
+    }
+
+    if (history && url.pathname === '/history/stats' && req.method === 'GET') {
+      try {
+        const { since, until, windowMs } = parseHistoryBounds(url);
+        const summary = history.summary({
+          windowMs: windowMs ?? (since == null ? 24 * 60 * 60 * 1000 : 0),
+          since,
+          until,
+        });
+        sendJson(res, 200, summary, {
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        });
+      } catch {
+        sendJson(res, 500, { ok: false, error: 'History stats failed' }, {
+          'cache-control': 'no-store',
+        });
+      }
+      return;
+    }
+
+    if (history && url.pathname.startsWith('/history/requests/') && req.method === 'GET') {
+      let id;
+      try {
+        id = decodeURIComponent(url.pathname.slice('/history/requests/'.length));
+      } catch {
+        sendJson(res, 400, openaiError(400, 'Invalid request id', 'invalid_request_error', 'invalid_id'));
+        return;
+      }
+      if (!id || id.includes('/')) {
+        sendJson(res, 404, openaiError(404, `Not found: ${req.method} ${url.pathname}`, 'invalid_request_error', 'not_found'));
+        return;
+      }
+      try {
+        const detail = history.getRequest(id);
+        if (!detail) {
+          sendJson(res, 404, openaiError(404, 'Request not found', 'invalid_request_error', 'not_found'));
+          return;
+        }
+        sendJson(res, 200, detail, {
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        });
+      } catch {
+        sendJson(res, 500, { ok: false, error: 'History lookup failed' }, {
+          'cache-control': 'no-store',
+        });
+      }
       return;
     }
 
@@ -1339,5 +1929,14 @@ export function createProxyServer({
     socket.setNoDelay(true);
   });
 
-  return { server, stats, pool, telemetry };
+  return {
+    server,
+    stats,
+    pool,
+    telemetry,
+    beginDrain,
+    isDraining: () => draining,
+    waitForIdle,
+    hedgeBudgetSnapshot,
+  };
 }

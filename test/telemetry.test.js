@@ -56,3 +56,49 @@ test('setKey records the winning key without changing attempt counts', () => {
   assert.equal(active.attempts, 2);
   assert.equal(active.retries, 1);
 });
+
+test('streaming TPS and per-key TTFT percentiles are reported separately from end-to-end TPS', () => {
+  const telemetry = new Telemetry();
+  const now = 1_000_000;
+  const samples = [
+    { keyId: 'account-a', completionTokens: 80, ttftMs: 100, generationMs: 1000, streamMs: 800 },
+    { keyId: 'account-b', completionTokens: 100, ttftMs: 300, generationMs: 2000, streamMs: 1000 },
+    { keyId: 'account-a', completionTokens: 50, ttftMs: 200, generationMs: 1000, streamMs: 1000 },
+  ];
+  samples.forEach((sample, index) => {
+    const startedAt = now - sample.generationMs - 10 - index;
+    const id = telemetry.start({ startedAt, model: 'm', stream: true });
+    telemetry.attempt(id, sample.keyId);
+    telemetry.setUsage(id, {
+      usage: { prompt_tokens: 10, completion_tokens: sample.completionTokens, total_tokens: sample.completionTokens + 10 },
+      ttftMs: sample.ttftMs,
+      generationMs: sample.generationMs,
+      streamMs: sample.streamMs,
+    });
+    telemetry.finish(id, { status: 200, outcome: 'completed', endedAt: now });
+  });
+
+  const snapshot = telemetry.snapshot({ now, limit: 10 });
+  const tps = snapshot.tps;
+  assert.equal(tps.sampleCount, 3);
+  assert.equal(tps.avg, 57.5); // (80+100+50) tokens / (1+2+1) s
+  assert.equal(tps.streamAvg, 82.1);
+  assert.equal(tps.streamLast, 50);
+  assert.equal(tps.streamSampleCount, 3);
+  assert.equal(tps.streamCompletionTokens, 230);
+  assert.equal(tps.stream.avg, 82.1);
+  assert.equal(tps.endToEnd.avg, tps.avg);
+
+  assert.equal(snapshot.ttft.count, 3);
+  assert.equal(snapshot.ttft.p50Ms, 200);
+  assert.equal(snapshot.ttft.p95Ms, 290);
+
+  const keyA = tps.keys.find((entry) => entry.id === 'account-a');
+  const keyB = tps.keys.find((entry) => entry.id === 'account-b');
+  assert.equal(keyA.ttftP50Ms, 150);
+  assert.equal(keyA.ttftP95Ms, 195);
+  assert.equal(keyA.streamTps, 130);
+  assert.equal(keyB.ttftP50Ms, 300);
+  assert.equal(keyB.ttftP95Ms, 300);
+  assert.equal(keyB.streamTps, 100);
+});
